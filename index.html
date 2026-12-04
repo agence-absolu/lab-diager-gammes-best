@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RockFaster — le béton armé n’a jamais été aussi tendre</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="preload" href="/img/foret-silhouette.svg" as="fetch" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+
+    <!-- Chargeur : la silhouette du foret se dessine au trait, puis se
+         remplit au rythme des fichiers qui arrivent. Le tracé est injecté
+         depuis /img/foret-silhouette.svg. -->
+    <div id="loader"></div>
+
+    <!--
+      Le visuel (béton, forets, lasers) est rendu dans le canvas plein écran ;
+      cette couche ne porte que le texte et le bouton. Le bloc .hero__stage
+      réserve la place du foret pour que la colonne de texte ne vienne jamais
+      le recouvrir.
+    -->
+    <header class="hero" aria-busy="true">
+      <div class="hero__frame">
+        <div class="hero__copy">
+          <p class="hero__kicker">+RAPIDE +PRÉCIS +RÉSISTANT</p>
+
+          <div class="hero__wordmark">
+            <img src="/img/rockfaster-wordmark.png" alt="RockFaster" width="439" height="75" />
+            <!-- Reflet diagonal : le SVG est découpé par l'alpha du lettrage. -->
+            <div class="hero__wordmark-sheen" aria-hidden="true">
+              <img src="/img/rockfaster-mask-fill.svg" alt="" width="278" height="127" />
+            </div>
+          </div>
+
+          <h1 class="hero__title">Le béton armé n’a jamais été <strong>aussi tendre</strong></h1>
+
+          <img class="hero__dots" src="/img/separator-dots.svg" alt="" width="207" height="5" />
+
+          <p class="hero__lede">
+            Forets béton armé de Ø 5 à 20 mm adaptés à tous vos besoins de fixation et de passage
+            de câbles et tuyaux.
+          </p>
+
+          <a class="hero__cta" href="#produits">
+            <img class="hero__cta-sheen" src="/img/button-yellow.svg" alt="" width="458" height="82" />
+            <span>Voir les produits rockfaster</span>
+          </a>
+        </div>
+
+        <div class="hero__stage" aria-hidden="true"></div>
+      </div>
+    </header>
+
+    <!--
+      L'écran d'arrivée de la transition : le foret principal a basculé dans
+      son axe, on le voit de face, et cette fiche vient se poser à sa droite.
+      Elle reste hors flux et invisible tant que `body.is-spec` n'est pas là —
+      c'est la scène 3D qui la pose, au bout de la course de défilement.
+    -->
+    <section class="spec spec--right spec--first" aria-hidden="true">
+      <p class="spec__caliber">Ø 5 à 7</p>
+
+      <div class="spec__wordmark">
+        <img src="/img/rockfaster-wordmark.png" alt="RockFaster" width="439" height="75" />
+        <div class="spec__wordmark-sheen" aria-hidden="true">
+          <img src="/img/rockfaster-mask-fill.svg" alt="" width="278" height="127" />
+        </div>
+      </div>
+
+      <div class="spec__dots" aria-hidden="true"></div>
+
+      <p class="spec__claim">
+        <strong>4 taillants</strong>
+        pour une évacuation des poussières optimisée.
+      </p>
+    </section>
+
+    <!--
+      La section suivante : le premier foret sort par la gauche, cette
+      seconde fiche prend sa place — à gauche cette fois — et le deuxième
+      foret arrive par la droite, déjà dans l'axe.
+    -->
+    <section class="spec spec--left spec--long spec--second" aria-hidden="true">
+      <p class="spec__caliber">Ø 8 à 20</p>
+
+      <div class="spec__wordmark">
+        <img src="/img/rockfaster-wordmark.png" alt="RockFaster" width="439" height="75" />
+        <div class="spec__wordmark-sheen" aria-hidden="true">
+          <img src="/img/rockfaster-mask-fill.svg" alt="" width="278" height="127" />
+        </div>
+        <span class="spec__plus" aria-hidden="true">+</span>
+      </div>
+
+      <div class="spec__dots" aria-hidden="true"></div>
+
+      <p class="spec__claim">
+        <strong>5 taillants</strong>
+        pour une destruction optimale du béton en un minimum de temps.
+      </p>
+    </section>
+
+    <!-- Troisième section, bâtie sur la même base que la deuxième. -->
+    <section class="spec spec--right spec--long spec--third" aria-hidden="true">
+      <p class="spec__caliber">Ø 22 à 32</p>
+
+      <div class="spec__wordmark">
+        <img src="/img/rockfaster-wordmark.png" alt="RockFaster" width="439" height="75" />
+        <div class="spec__wordmark-sheen" aria-hidden="true">
+          <img src="/img/rockfaster-mask-fill.svg" alt="" width="278" height="127" />
+        </div>
+        <span class="spec__plus" aria-hidden="true">+</span>
+      </div>
+
+      <div class="spec__dots" aria-hidden="true"></div>
+
+      <p class="spec__claim">
+        <strong>6 taillants</strong>
+        pour les grands diamètres, sans forcer sur la machine ni sur le poignet.
+      </p>
+    </section>
+
+    <!--
+      Quatrième section : la plaquette carbure. Le 6 taillants sort par la
+      gauche, les faisceaux reviennent au centre du cadre, et une seconde
+      instance du 4 taillants monte du coin bas-droite en gros plan.
+
+      Pas de calibre ni de lettrage ici : la maquette ne garde que le titre,
+      l'argument et le filet. D'où `spec--plain`, qui reprend le rail et la
+      typographie des autres fiches sans leur en-tête.
+    -->
+    <section class="spec spec--plain spec--fourth" aria-hidden="true">
+      <div class="spec__dots" aria-hidden="true"></div>
+
+      <p class="spec__claim">
+        <strong>Plaquette en carbure premium</strong>
+        30% de carbure en plus pour une meilleure durée de vie.
+      </p>
+    </section>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

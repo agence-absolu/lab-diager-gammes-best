@@ -1,0 +1,623 @@
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #050505;
+  overflow: hidden;
+  /* Le héros est épinglé : la page ne défile pas, c'est le défilement qui
+     joue la transition. `overscroll-behavior` coupe le rebond élastique des
+     navigateurs mobiles, qui décollait le texte du haut de l'écran alors
+     même qu'il n'y a rien à faire défiler. */
+  overscroll-behavior: none;
+}
+
+#scene {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* ---------- Héros ----------
+
+   Le rendu de référence est une fenêtre Chrome plein écran : 1512 × 800 de
+   zone utile, dans laquelle la maquette pose un cadre de 1398 × 638 centré.
+   `--u` vaut 1px à cette taille exacte et suit ensuite le plus contraignant
+   des deux côtés — la composition est donc homothétique, elle grandit et
+   rétrécit d'un bloc sans jamais se recomposer ni déborder.
+
+   Ces quatre nombres sont aussi ceux de REF_VIEW / REF_STAGE dans main.js :
+   c'est ce qui cale les forets et les lasers sur le texte. Les changer ici
+   demande de les changer là-bas. */
+
+:root {
+  --ref-w: 1512;
+  --ref-h: 800;
+  --frame-w: 1398;
+  --frame-h: 638;
+  --u: min(100vw / var(--ref-w), 100vh / var(--ref-h));
+}
+
+.hero {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 calc(57 * var(--u));
+  pointer-events: none;
+}
+
+/* Le retrait horizontal de la maquette est porté par les colonnes, pas par le
+   cadre : une percentage width se résout sur la boîte de contenu, donc un
+   padding sur le cadre empêcherait la colonne de texte de faire vraiment 50 %
+   de celui-ci. */
+.hero__frame {
+  display: flex;
+  align-items: center;
+  width: calc(var(--frame-w) * var(--u));
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: calc(12 * var(--u));
+  overflow: hidden;
+}
+
+.hero__copy {
+  flex: 0 0 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: calc(24 * var(--u));
+  padding: calc(10 * var(--u)) calc(24 * var(--u)) calc(10 * var(--u)) calc(114 * var(--u));
+}
+
+/* Le bandeau noir est opaque : il détache le surtitre du béton derrière. */
+.hero__kicker {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: calc(23 * var(--u));
+  padding: 0 calc(6 * var(--u));
+  background: #000;
+  color: #fff;
+  font: 700 calc(17 * var(--u)) / 1.2 Poppins, system-ui, sans-serif;
+  letter-spacing: calc(5.44 * var(--u));
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.hero__wordmark {
+  position: relative;
+  width: calc(439 * var(--u));
+  height: calc(74.596 * var(--u));
+}
+
+.hero__wordmark > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Le reflet déborde du lettrage ; l'alpha du PNG le retaille dessus. */
+.hero__wordmark-sheen {
+  position: absolute;
+  left: calc(178.463 * var(--u));
+  top: calc(-10.498 * var(--u));
+  width: calc(277.715 * var(--u));
+  height: calc(126.933 * var(--u));
+  -webkit-mask-image: url('/img/rockfaster-mask.png');
+  mask-image: url('/img/rockfaster-mask.png');
+  -webkit-mask-size: calc(439 * var(--u)) calc(74.596 * var(--u));
+  mask-size: calc(439 * var(--u)) calc(74.596 * var(--u));
+  -webkit-mask-position: calc(-178.463 * var(--u)) calc(10.498 * var(--u));
+  mask-position: calc(-178.463 * var(--u)) calc(10.498 * var(--u));
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+.hero__wordmark-sheen > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.hero__title {
+  margin: 0;
+  width: calc(399 * var(--u));
+  color: #f6f6f6;
+  font: 400 calc(52 * var(--u)) / 0.95 Poppins, system-ui, sans-serif;
+}
+
+.hero__title strong { font-weight: 700; }
+
+.hero__dots {
+  display: block;
+  width: calc(207 * var(--u));
+  height: calc(5 * var(--u));
+}
+
+.hero__lede {
+  margin: 0;
+  width: calc(439 * var(--u));
+  color: rgba(255, 255, 255, 0.8);
+  font: 300 calc(16 * var(--u)) / 1.2 Poppins, system-ui, sans-serif;
+}
+
+.hero__cta {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(16 * var(--u)) calc(24 * var(--u));
+  border-radius: calc(12 * var(--u));
+  background: #fcc811;
+  color: #2e2b2f;
+  font: 500 calc(16 * var(--u)) / calc(24 * var(--u)) Poppins, system-ui, sans-serif;
+  text-align: center;
+  text-decoration: none;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  pointer-events: auto;
+  /* 300 ms mesurés sur le screencast, dans les deux sens. */
+  transition: color 0.3s ease;
+}
+
+.hero__cta:focus-visible {
+  outline: 2px solid #f8ff99;
+  outline-offset: 3px;
+}
+
+/* Le voile noir de la maquette. Son bord supérieur est oblique, plus haut à
+   droite qu'à gauche : au repos il n'en dépasse qu'un coin en bas à droite du
+   bouton, et au survol il remonte jusqu'à le couvrir entièrement. C'est ce
+   glissement, et non un fondu, que montre l'enregistrement — le front noir
+   balaie le bouton de bas en haut, le côté droit se couvrant en premier. */
+.hero__cta-sheen {
+  position: absolute;
+  left: 50%;
+  /* 58u : le bouton fait 56u de haut, le voile est donc entièrement sous son
+     bord bas au repos. La maquette le laissait dépasser de quelques pixels
+     en bas à droite — on le descend juste assez pour qu'il n'en reste rien. */
+  top: calc(58 * var(--u));
+  width: calc(458 * var(--u));
+  height: calc(82 * var(--u));
+  transform: translateX(-50%) translateY(0);
+  pointer-events: none;
+  transition: transform 0.3s ease;
+  /* Le voile ne fait que 82u de haut : une fois son bord oblique remonté
+     au-dessus du bouton, son bas repasserait à l'intérieur et laisserait
+     réapparaître une bande jaune. L'ombre portée, pleine et sans flou, le
+     prolonge vers le bas — elle reste hors cadre au repos. */
+  box-shadow: 0 calc(60 * var(--u)) 0 0 #000;
+}
+
+/* Course : 58u pour ramener le voile au bord haut du bouton, 36u de plus pour
+   que le point le plus bas de son bord oblique (33,2u) passe au-dessus. */
+.hero__cta:hover .hero__cta-sheen,
+.hero__cta:focus-visible .hero__cta-sheen {
+  transform: translateX(-50%) translateY(calc(-94 * var(--u)));
+}
+
+.hero__cta:hover,
+.hero__cta:focus-visible {
+  color: #f6f6f6;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero__cta,
+  .hero__cta-sheen { transition-duration: 0.01ms; }
+}
+
+.hero__cta > span { position: relative; }
+
+/* Moitié droite : le foret est rendu en WebGL derrière, cette colonne ne fait
+   que tenir la hauteur du cadre et garder le texte à l'écart. */
+.hero__stage {
+  flex: 0 0 50%;
+  height: calc(638 * var(--u));
+}
+
+/* Sous 900px le cadre n'a plus la largeur de deux colonnes : on l'empile,
+   texte en haut, forets en bas. `--u` cesse alors de suivre la fenêtre
+   entière pour se caler sur la seule colonne de texte (699u, soit la moitié
+   du cadre), sans quoi le texte deviendrait illisible.
+
+   `.hero__stage` n'est pas masquée : c'est elle qui dit à la scène 3D où
+   poser les forets (voir readStage dans main.js). La masquer les laisserait
+   derrière le texte. */
+@media (max-width: 900px) {
+  :root { --u: calc((100vw - 48px) / 699); }
+
+  .hero { align-items: stretch; padding: calc(24 * var(--u)) 24px; }
+
+  .hero__frame {
+    flex-direction: column;
+    width: 100%;
+  }
+
+  .hero__copy {
+    flex: 0 0 auto;
+    width: 100%;
+    padding: calc(24 * var(--u)) 0 calc(24 * var(--u)) 0;
+  }
+
+  /* La bande du bas prend ce qui reste, avec un plancher pour que les forets
+     gardent de quoi se lire même sur une fenêtre très basse. */
+  .hero__stage {
+    flex: 1 1 auto;
+    width: 100%;
+    height: auto;
+    min-height: 38vh;
+  }
+}
+
+/* ---------- Fiche produit ----------
+
+   L'écran d'arrivée de la transition. Posée dans le même repère que le
+   héros : la maquette la place à (750, 270) dans le viewport de référence de
+   1512 × 800, et toutes ses mesures sont en `--u` comme le reste.
+
+   Elle n'apparaît qu'une fois le foret arrivé dans son axe : c'est la scène
+   3D qui pose `body.is-spec` au bout de la course de défilement. */
+
+.spec {
+  position: fixed;
+  z-index: 2;
+  opacity: 0;
+  /* Le rail : au repos la fiche attend à droite du cadre, et c'est de là
+     qu'elle entre quand on descend. `--spec-side` vaut +1 pour la fiche qui
+     attend à droite, -1 pour celle qui est déjà partie à gauche ; la scène 3D
+     le bascule au moment où la section change, pour que le texte suive le
+     foret au lieu de monter dans son coin. */
+  --spec-side: 1;
+  /* La course du rail. Assez ample pour se lire comme un glissement et non
+     comme un sursaut : à 42 unités l'œil ne voyait qu'un fondu. */
+  --spec-travel: 110;
+  transform: translateX(calc(var(--spec-side) * var(--spec-travel) * var(--u)));
+  transition: opacity 0.55s ease, transform 0.9s cubic-bezier(0.22, 0.8, 0.3, 1);
+  pointer-events: none;
+}
+
+/* Les fiches partagent `.spec` : chaque règle vise donc son modificateur,
+   sans quoi elles s'allumeraient toutes ensemble. Une seule classe est posée
+   à la fois sur le corps — c'est la scène qui décide laquelle. */
+body.is-spec-1 .spec--first,
+body.is-spec-2 .spec--second,
+body.is-spec-3 .spec--third,
+body.is-spec-4 .spec--fourth {
+  opacity: 1;
+  transform: none;
+}
+
+/* Une fiche dépassée est sortie par la gauche, pas rangée à droite : sans
+   ça elle reviendrait sur ses pas au lieu de laisser la place. */
+body.is-past-1 .spec--first,
+body.is-past-2 .spec--second,
+body.is-past-3 .spec--third,
+body.is-past-4 .spec--fourth {
+  --spec-side: -1;
+}
+
+/* ---------- Les trois réglages d'une fiche ----------
+
+   Le côté du cadre, la longueur du filet, et laquelle est à l'écran — trois
+   choses indépendantes, donc trois familles de classes. `--right` / `--left`
+   posent la fiche ; `--long` allonge le filet pour les textes de trois
+   lignes ; `--first` / `--second` / `--third` ne servent qu'à les désigner.
+
+   Sans cette séparation, afficher l'une en afficherait une autre, et changer
+   un côté obligerait à déplacer aussi le filet. */
+
+.spec--right {
+  left: calc(50% - 6 * var(--u)); /* 750 - 756, le centre du repère */
+  top: calc(50% - 130 * var(--u)); /* 270 - 400 */
+  width: calc(479 * var(--u));
+}
+
+.spec--left {
+  left: calc(50% - 507 * var(--u)); /* 249 - 756 */
+  top: calc(50% - 145 * var(--u)); /* 255 - 400 */
+  width: calc(476 * var(--u));
+}
+
+/* Le « + » de RockFaster+, posé au bout du lettrage. */
+.spec__plus {
+  position: absolute;
+  left: calc(218 * var(--u));
+  /* 47 dans la maquette, mais relatif au bloc ; le lettrage y commence à 44. */
+  top: calc(3 * var(--u));
+  width: calc(47 * var(--u));
+  height: calc(37 * var(--u));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #f6f6f6;
+  font: 700 calc(50 * var(--u)) / 1.2 Poppins, system-ui, sans-serif;
+}
+
+.spec--long .spec__dots {
+  left: calc(11 * var(--u));
+  top: calc(177 * var(--u)); /* centre du filet : 100 + 154 / 2 */
+  width: calc(154 * var(--u));
+  margin-left: calc(-77 * var(--u));
+  background-image: url('/img/spec-dots-154.svg');
+}
+
+.spec--long .spec__claim {
+  margin-top: calc(14 * var(--u));
+  padding-left: calc(35 * var(--u));
+}
+
+.spec__caliber {
+  margin: 0;
+  color: #f6f6f6;
+  font: 600 calc(32 * var(--u)) / 1.2 Poppins, system-ui, sans-serif;
+  white-space: nowrap;
+}
+
+/* Même lettrage que le héros, à l'échelle de la fiche : 218u de large contre
+   439u, soit très exactement la moitié. */
+.spec__wordmark {
+  position: relative;
+  width: calc(218 * var(--u));
+  height: calc(37.043 * var(--u));
+  margin-top: calc(6 * var(--u));
+}
+
+.spec__wordmark > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.spec__wordmark-sheen {
+  position: absolute;
+  left: calc(88.622 * var(--u));
+  top: calc(-5.213 * var(--u));
+  width: calc(137.909 * var(--u));
+  height: calc(63.033 * var(--u));
+  -webkit-mask-image: url('/img/rockfaster-mask.png');
+  mask-image: url('/img/rockfaster-mask.png');
+  -webkit-mask-size: calc(218 * var(--u)) calc(37.043 * var(--u));
+  mask-size: calc(218 * var(--u)) calc(37.043 * var(--u));
+  -webkit-mask-position: calc(-88.622 * var(--u)) calc(5.213 * var(--u));
+  mask-position: calc(-88.622 * var(--u)) calc(5.213 * var(--u));
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+.spec__wordmark-sheen > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Les pointillés verticaux de la maquette sont le même trait que le
+   séparateur du héros, dressé d'un quart de tour. L'image fait 116u de long :
+   c'est donc sa longueur qui devient la hauteur du filet. */
+.spec__claim {
+  margin: calc(21 * var(--u)) 0 0;
+  padding-left: calc(38 * var(--u));
+  width: calc(441 * var(--u));
+  color: #f6f6f6;
+  font: 300 calc(32 * var(--u)) / 1.2 Poppins, system-ui, sans-serif;
+}
+
+/* Le filet est posé par son centre — (14, 166) dans la maquette — puis
+   ramené d'une demi-largeur et d'une demi-hauteur, pour que la rotation d'un
+   quart de tour se fasse autour de ce point et non du coin. */
+.spec__dots {
+  position: absolute;
+  left: calc(14 * var(--u));
+  top: calc(166 * var(--u));
+  width: calc(116 * var(--u));
+  height: calc(5 * var(--u));
+  margin: calc(-2.5 * var(--u)) 0 0 calc(-58 * var(--u));
+  background: url('/img/spec-dots.svg') center / 100% 100% no-repeat;
+  transform: rotate(-90deg);
+}
+
+.spec__claim strong {
+  display: block;
+  font-weight: 500;
+  font-size: calc(48 * var(--u));
+}
+
+/* ---------- La fiche de la plaquette carbure ----------
+
+   Ni calibre ni lettrage : la maquette ne garde que le titre, l'argument et
+   le filet. Elle reprend donc le rail, la typographie et le relais des
+   autres fiches, et ne redéfinit que ce qui change.
+
+   Elle est posée par le haut réel de son texte — (221, 258) dans le repère
+   de référence — et non par le cadre qui l'entoure dans Figma : ce cadre est
+   la boîte de l'auto-layout, et le texte y déborde par le haut. Les mesures
+   viennent d'un artboard de 1440 × 850 ; le cadre de 1398 × 638 centré leur
+   est commun avec le nôtre, d'où le report (x + 15, y − 25). */
+
+.spec--plain {
+  left: calc(50% - 535 * var(--u)); /* 221 - 756 */
+  top: calc(50% - 142 * var(--u)); /* 258 - 400 */
+  width: calc(476 * var(--u));
+}
+
+/* Le même trait au même pas, sur toute la hauteur du bloc : 270u, contre 116
+   et 154 ailleurs. Comme les autres il est posé par son centre, puis ramené
+   d'une demi-longueur pour que le quart de tour pivote autour de ce point. */
+.spec--plain .spec__dots {
+  left: calc(11 * var(--u));
+  top: calc(143 * var(--u)); /* centre du filet : 8 + 270 / 2 */
+  width: calc(270 * var(--u));
+  margin-left: calc(-135 * var(--u));
+  background-image: url('/img/spec-dots-270.svg');
+}
+
+.spec--plain .spec__claim {
+  margin: 0;
+  padding-left: calc(35 * var(--u));
+}
+
+/* La maquette laisse une ligne pleine entre le titre et l'argument — une
+   ligne de 48u à 1,2 d'interligne, soit 57,6u. */
+.spec--plain .spec__claim strong {
+  margin-bottom: calc(57.6 * var(--u));
+}
+
+@media (max-width: 900px) {
+  /* Pas de colonne de droite sur un écran haut : la fiche prend la place du
+     texte du héros, en haut, et le foret reste dans la bande du bas. */
+  .spec {
+    left: 24px;
+    top: calc(24 * var(--u));
+    width: calc(100% - 48px);
+  }
+}
+
+/* ---------- Outils de mise au point ---------- */
+
+.lil-gui {
+  --background-color: rgba(18, 18, 20, 0.88);
+  --widget-color: rgba(255, 255, 255, 0.09);
+  --font-size: 11px;
+  /* Pas de backdrop-filter : flouter l'arrière-plan d'un panneau posé sur un
+     canvas qui change à chaque image force un reflou permanent sur toute sa
+     surface, à la charge du compositeur. Un fond opaque coûte zéro. */
+  background: rgba(18, 18, 20, 0.96);
+}
+
+/* Le panneau se place en haut à droite par défaut : on le décale sous le
+   compteur de FPS, qui occupe ce coin. */
+.lil-gui.autoPlace {
+  top: 34px;
+}
+
+/* Compteur de FPS — coin haut droit, au-dessus du canvas et de lil-gui. */
+#fps {
+  position: fixed;
+  top: 10px;
+  right: 10px;
+  z-index: 10;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #d8f8c0;
+  font: 500 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+}
+
+/* ---------- Chargeur ----------
+
+   La page démarre sur le ton sombre du béton — le même que le fond de la
+   scène 3D — et chaque élément s'y fond dès que son fichier arrive. Le
+   chargeur n'occulte donc rien : il flotte par-dessus pendant que la scène
+   se compose derrière lui.                                                  */
+
+html, body { background: #232220; }
+
+/* Masquée par défaut : elle n'apparaît que si le chargement traîne vraiment
+   (voir LOADER_GRACE dans reveal.js). Sur une page en cache, la scène se
+   compose seule et la barre n'est jamais montrée. */
+#loader {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  z-index: 20;
+  width: min(420px, 62vw);
+  opacity: 0;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  transition: opacity 0.7s ease, transform 0.7s ease;
+}
+
+#loader.is-visible { opacity: 1; }
+
+#loader.is-done {
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(1.04);
+}
+
+.loader__drill {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+/* Trait fin : la silhouette fait près de 2300 unités de long dans son
+   viewBox, une épaisseur de 4 y vaut moins d'un pixel à l'écran. */
+.loader__outline {
+  fill: none;
+  stroke: #f6f6f6;
+  stroke-width: 4;
+  stroke-linejoin: round;
+}
+
+.loader__fill { fill: #fcc811; }
+
+.loader__pct {
+  margin: calc(14 * var(--u, 1px)) 0 0;
+  color: rgba(255, 255, 255, 0.55);
+  font: 500 11px/1 Poppins, ui-monospace, monospace;
+  letter-spacing: 0.22em;
+  text-align: center;
+}
+
+/* ---------- Apparition du texte ----------
+
+   Tout part à zéro. `is-ready` est posée quand le dernier fichier est arrivé,
+   et l'échelonnement se fait ici plutôt qu'en JS : c'est de la mise en scène,
+   pas de la logique.                                                        */
+
+.hero__copy > * {
+  opacity: 0;
+  transform: translateY(10px);
+  transition: opacity 0.8s ease, transform 0.8s cubic-bezier(0.22, 0.8, 0.3, 1);
+}
+
+.hero__frame {
+  border-color: transparent;
+  transition: border-color 1.2s ease 0.5s;
+}
+
+body.is-ready .hero__frame { border-color: rgba(255, 255, 255, 0.2); }
+
+body.is-ready .hero__copy > * {
+  opacity: 1;
+  transform: none;
+}
+
+body.is-ready .hero__copy > :nth-child(1) { transition-delay: 0.05s; }
+body.is-ready .hero__copy > :nth-child(2) { transition-delay: 0.17s; }
+body.is-ready .hero__copy > :nth-child(3) { transition-delay: 0.29s; }
+body.is-ready .hero__copy > :nth-child(4) { transition-delay: 0.41s; }
+body.is-ready .hero__copy > :nth-child(5) { transition-delay: 0.53s; }
+body.is-ready .hero__copy > :nth-child(6) { transition-delay: 0.65s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .hero__copy > *,
+  .hero__frame,
+  #loader { transition-duration: 0.01ms; }
+  .hero__copy > * { transform: none; }
+}
+
+/* ---------- Sortie du texte du héros ----------
+
+   Posée ici, après `is-ready` : les deux règles ont la même spécificité, et
+   c'est la dernière qui gagne. Les deux blocs de texte ne doivent jamais se
+   lire en même temps. */
+
+body.is-transitioned .hero__copy > * {
+  opacity: 0;
+  transform: translateY(calc(-14 * var(--u)));
+  transition: opacity 0.45s ease, transform 0.6s ease;
+  transition-delay: 0s;
+}
+
+body.is-transitioned .hero__frame { border-color: transparent; }

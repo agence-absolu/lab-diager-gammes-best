@@ -1,0 +1,2409 @@
+import * as THREE from 'three'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js'
+import GUI from 'lil-gui'
+import {
+  easeInOut,
+  easeOut,
+  easePow,
+  markLoaded,
+  mountLoader,
+  onLoaded,
+  tween,
+  updateTweens,
+  whenAllLoaded,
+} from './reveal.js'
+import './style.css'
+
+const canvas = document.querySelector('#scene')
+
+// Sur un écran à forte densité, le canvas est déjà rendu à 2x puis réduit :
+// c'est du suréchantillonnage, qui lisse les bords aussi bien que le MSAA. Le
+// demander en plus revient à payer deux fois la même chose, pour rien de
+// visible — on ne le garde donc que si le ratio est inférieur à 2.
+const pixelRatio = Math.min(window.devicePixelRatio, 2)
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: pixelRatio < 2 })
+renderer.setPixelRatio(pixelRatio)
+renderer.toneMapping = THREE.ACESFilmicToneMapping
+renderer.toneMappingExposure = 1.15
+renderer.outputColorSpace = THREE.SRGBColorSpace
+// Activée/désactivée avec le réglage « auto-ombrage » : voir setShadows().
+renderer.shadowMap.enabled = false
+renderer.shadowMap.type = THREE.PCFSoftShadowMap
+
+const scene = new THREE.Scene()
+// La page démarre sur le ton sombre du béton : c'est le fond du chargeur, et
+// le mur vient s'y fondre une fois sa photo arrivée.
+const CONCRETE_DARK = 0x232220
+
+// Montée des lumières au chargement, de 0 à 1 (voir la section Révélation).
+let lightGain = 0
+
+// Décalage d'entrée du foret, en % de viewport : positif = hors champ à droite.
+scene.background = new THREE.Color(CONCRETE_DARK)
+
+const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 100)
+camera.position.set(0, 0, 6)
+
+/* ---------- Le mur de béton ---------- */
+
+const loader = new THREE.TextureLoader()
+
+// Normale tangent-space extraite de la planche de référence.
+const normalMap = loader.load('/textures/concrete-normal.png', () => markLoaded('normal'))
+// Répétition franche, pas en miroir : un miroir ne retourne pas les
+// composantes X/Y de la normale, la pente s'inverserait sur l'axe de pliage et
+// dessinerait un filet en relief. La tuile est raccordée à la génération.
+normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping
+// 4 suffit : le mur fait face à la caméra, le filtrage anisotrope n'a presque
+// rien à corriger, et le maximum (16) se paie à chaque fragment plein écran.
+normalMap.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy())
+
+// La photo de béton donne les taches et l'usure lentes de la couleur de base.
+const colorMap = loader.load('/textures/concrete-base.jpg', () => markLoaded('base'))
+colorMap.colorSpace = THREE.SRGBColorSpace
+colorMap.wrapS = colorMap.wrapT = THREE.ClampToEdgeWrapping
+
+// Départ volontairement muet : teinte sombre et relief à plat. Chaque
+// révélation ci-dessous ramène une de ces valeurs vers son réglage.
+const wallMaterial = new THREE.MeshStandardMaterial({
+  color: CONCRETE_DARK,
+  roughness: 0.95,
+  metalness: 0.0,
+  normalMap,
+  normalScale: new THREE.Vector2(0, 0),
+  map: colorMap,
+  envMapIntensity: 0.25,
+})
+
+const wall = new THREE.Mesh(new THREE.PlaneGeometry(1, 1, 1, 1), wallMaterial)
+wall.receiveShadow = true
+
+// Toile de fond, pas obstacle. Le mur est peint en premier et ne participe
+// pas au tampon de profondeur : tout ce qui vient après se pose dessus, quelle
+// que soit sa profondeur.
+//
+// Sans ça il servait de plan de coupe sans l'avoir décidé. À l'écran de
+// référence, le foret de présentation est à z = −7,36 et ne dépasse du mur
+// que de 3,3 unités sur 21 — 84 % de sa longueur était déjà masquée. Or sa
+// taille suit `stageFit()`, donc la largeur de la fenêtre : sous un facteur
+// de 0,69, ce qui dépassait ne dépassait plus et le foret disparaissait
+// entièrement dans le béton. C'est le cas que montrait la capture.
+//
+// Reculer le mur aurait aussi marché, mais le soleil est une lumière
+// ponctuelle à décroissance posée à 2,45 unités de lui : à z = −25 le béton
+// recevait 29 fois moins de lumière, et la nappe rasante qui révèle le grain
+// s'aplatissait. Mesuré à l'écran, le fond virait au noir uniforme. Ici le
+// mur ne bouge pas d'un millimètre, son éclairage est donc intact.
+wall.renderOrder = -1
+wallMaterial.depthTest = false
+wallMaterial.depthWrite = false
+
+scene.add(wall)
+
+/* ---------- Lumière ---------- */
+
+// Nappe de soleil rasante : c'est elle qui révèle le grain.
+const sun = new THREE.PointLight(0xfff1dd, 26, 0, 1.4)
+sun.position.set(0, 0, 2.2)
+// castShadow reste piloté par setShadows(). Sur une lumière ponctuelle la
+// carte d'ombre est une cube map : la laisser active coûte six rendus de
+// 2048x2048 par image, même quand plus aucun objet ne projette d'ombre.
+sun.castShadow = false
+sun.shadow.mapSize.set(2048, 2048)
+sun.shadow.camera.near = 0.2
+sun.shadow.camera.far = 12
+sun.shadow.bias = -0.002
+sun.shadow.radius = 4
+scene.add(sun)
+
+// Halo large et très faible, pour que les bords ne tombent pas à zéro absolu.
+const fill = new THREE.PointLight(0x8fa3b8, 3.0, 0, 0.8)
+fill.position.set(0, 0, 5)
+scene.add(fill)
+
+const ambient = new THREE.AmbientLight(0x4a515c, 0.45)
+scene.add(ambient)
+
+/* ---------- Environnement (HDRI) ---------- */
+
+// La 4k d'origine (23 Mo) a été rééchantillonnée en linéaire puis réencodée en
+// RGBE par scripts/make-hdri.mjs : 512 Ko en 512px, 2 Mo en 1k. Seul le PMREM
+// compte ici, donc la 512 suffit presque toujours.
+const pmrem = new THREE.PMREMGenerator(renderer)
+pmrem.compileEquirectangularShader()
+
+const HDRI_SOURCES = {
+  '512 px (391 Ko gzip)': '/hdr/industrial_512.hdr',
+  '1k (2 Mo)': '/hdr/industrial_1k.hdr',
+}
+const envCache = new Map()
+
+function applyEnvironment(key) {
+  if (key === 'aucune') {
+    scene.environment = null
+    markLoaded('env')
+    return
+  }
+  const url = HDRI_SOURCES[key]
+  if (envCache.has(url)) {
+    scene.environment = envCache.get(url)
+    return
+  }
+  new RGBELoader().load(url, (hdr) => {
+    hdr.mapping = THREE.EquirectangularReflectionMapping
+    const env = pmrem.fromEquirectangular(hdr).texture
+    hdr.dispose()
+    envCache.set(url, env)
+    if (settings.hdri === key) scene.environment = env
+    markLoaded('env')
+  })
+}
+
+
+/* ---------- Cavité ----------
+
+   Ce que l'occlusion en espace écran ne savait pas faire : creuser les alcôves
+   du foret, et elles seules. Le terme est dérivé de la géométrie une fois pour
+   toutes au chargement, stocké par sommet, puis injecté dans le matériau du
+   foret. Rien par image, rien sur le béton, rien sur les lasers.
+
+   Pour chaque sommet on moyenne, sur ses voisins, la projection de l'arête sur
+   la normale lissée. Si les voisins s'élèvent du côté de la normale, la surface
+   se referme : on est dans un creux. S'ils s'en écartent, c'est une arête
+   saillante. C'est une courbure moyenne discrète, en un seul passage sur les
+   triangles.                                                                  */
+
+/**
+ * Écrit un attribut `aCavity` (0 dans les zones plates et saillantes, 1 au
+ * fond des creux) sur la géométrie.
+ */
+function computeCavity(geometry) {
+  const pos = geometry.attributes.position
+  const nor = geometry.attributes.normal
+  if (!pos || !nor) return
+
+  const count = pos.count
+  const index = geometry.index
+
+  // Les arêtes vives du modèle CAO dédoublent les sommets : même position,
+  // normales différentes. Sans soudure par position, le voisinage serait
+  // rompu exactement là où se trouvent les alcôves qui nous intéressent.
+  const size = new THREE.Box3().setFromBufferAttribute(pos).getSize(new THREE.Vector3())
+  const tol = (size.length() || 1) * 1e-5
+  const byKey = new Map()
+  const weld = new Int32Array(count)
+
+  for (let i = 0; i < count; i++) {
+    const key =
+      `${Math.round(pos.getX(i) / tol)},` +
+      `${Math.round(pos.getY(i) / tol)},` +
+      `${Math.round(pos.getZ(i) / tol)}`
+    let rep = byKey.get(key)
+    if (rep === undefined) {
+      rep = i
+      byKey.set(key, i)
+    }
+    weld[i] = rep
+  }
+
+  // Normale lissée du sommet soudé : la moyenne des normales dédoublées.
+  const snx = new Float32Array(count)
+  const sny = new Float32Array(count)
+  const snz = new Float32Array(count)
+  for (let i = 0; i < count; i++) {
+    const r = weld[i]
+    snx[r] += nor.getX(i)
+    sny[r] += nor.getY(i)
+    snz[r] += nor.getZ(i)
+  }
+  for (let i = 0; i < count; i++) {
+    const len = Math.hypot(snx[i], sny[i], snz[i]) || 1
+    snx[i] /= len
+    sny[i] /= len
+    snz[i] /= len
+  }
+
+  const acc = new Float32Array(count)
+  const hits = new Uint32Array(count)
+
+  const addEdge = (ia, ib) => {
+    const a = weld[ia]
+    const b = weld[ib]
+    if (a === b) return
+    let dx = pos.getX(b) - pos.getX(a)
+    let dy = pos.getY(b) - pos.getY(a)
+    let dz = pos.getZ(b) - pos.getZ(a)
+    const len = Math.hypot(dx, dy, dz)
+    if (len === 0) return
+    dx /= len
+    dy /= len
+    dz /= len
+    acc[a] += dx * snx[a] + dy * sny[a] + dz * snz[a]
+    hits[a]++
+  }
+
+  const tri = (a, b, c) => {
+    addEdge(a, b); addEdge(b, a)
+    addEdge(b, c); addEdge(c, b)
+    addEdge(c, a); addEdge(a, c)
+  }
+
+  if (index) {
+    for (let i = 0; i < index.count; i += 3) {
+      tri(index.getX(i), index.getX(i + 1), index.getX(i + 2))
+    }
+  } else {
+    for (let i = 0; i < count; i += 3) tri(i, i + 1, i + 2)
+  }
+
+  for (let i = 0; i < count; i++) if (hits[i] > 0) acc[i] /= hits[i]
+
+  // Le zéro utile n'est pas 0 mais la médiane : sur ce maillage CAO le gros de
+  // la surface se tient à une valeur constante non nulle (triangulation très
+  // anisotrope), et prendre 0 pour référence saturait tout. On mesure donc
+  // l'écart à la surface « typique », ce qui recale aussi le signe de lui-même.
+  const sorted = []
+  for (let i = 0; i < count; i++) if (hits[i] > 0) sorted.push(acc[i])
+  sorted.sort((a, b) => a - b)
+  const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0
+
+  // Les deux côtés de l'écart à la médiane, mis à l'échelle chacun sur son 90e
+  // centile : une seule arête dégénérée suffirait sinon à écraser le reste.
+  // Le côté creux donne la cavité, le côté saillant donne les arêtes vives —
+  // c'est-à-dire exactement les taillants.
+  const deep = []
+  const sharp = []
+  for (let i = 0; i < count; i++) {
+    if (hits[i] === 0) continue
+    const d = median - acc[i]
+    if (d > 0) deep.push(d)
+    else if (d < 0) sharp.push(-d)
+  }
+  deep.sort((a, b) => a - b)
+  sharp.sort((a, b) => a - b)
+  const refDeep = deep.length ? deep[Math.floor(deep.length * 0.9)] || 1 : 1
+  const refSharp = sharp.length ? sharp[Math.floor(sharp.length * 0.9)] || 1 : 1
+
+  const cav = new Float32Array(count)
+  const ridge = new Float32Array(count)
+  for (let i = 0; i < count; i++) {
+    const d = median - acc[weld[i]]
+    cav[i] = Math.min(Math.max(d / refDeep, 0), 1)
+    ridge[i] = Math.min(Math.max(-d / refSharp, 0), 1)
+  }
+  geometry.setAttribute('aCavity', new THREE.BufferAttribute(cav, 1))
+  geometry.setAttribute('aRidge', new THREE.BufferAttribute(ridge, 1))
+}
+
+// Partagés par tous les matériaux du foret, pour que les curseurs agissent
+// d'un bloc.
+const cavityUniforms = {
+  uCavity: { value: 0.85 },
+  uCavityContrast: { value: 1.8 },
+  uCavityRough: { value: 0.35 },
+  uEdge: { value: 0.45 },
+  uEdgePower: { value: 2.0 },
+  uEdgeWidth: { value: 5 },
+  uEdgeColor: { value: new THREE.Color(0xf0c23a) },
+}
+
+/**
+ * Branche le terme de cavité sur un matériau standard.
+ *
+ * Le foret est métallique : sa couleur de base n'est pas une diffuse mais sa
+ * réflectance. L'assombrir assombrit donc bel et bien le reflet au fond des
+ * gorges — c'est ce qui donne le contraste cherché, là où une occlusion
+ * ambiante classique, qui ne touche que la diffuse indirecte, restait muette.
+ */
+function applyCavity(material) {
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, cavityUniforms)
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nattribute float aCavity;\nattribute float aRidge;\n' +
+          'varying float vCavity;\nvarying float vRidge;',
+      )
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvCavity = aCavity;\nvRidge = aRidge;',
+      )
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform float uCavity;\nuniform float uCavityContrast;\n' +
+          'uniform float uCavityRough;\nuniform float uEdge;\nuniform float uEdgePower;\n' +
+          'uniform float uEdgeWidth;\nuniform vec3 uEdgeColor;\n' +
+          'varying float vCavity;\nvarying float vRidge;',
+      )
+      .replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+        float cav = pow(clamp(vCavity, 0.0, 1.0), uCavityContrast);
+        diffuseColor.rgb *= 1.0 - cav * uCavity;`,
+      )
+      // Un fond de gorge est moins poli qu'une arête : le reflet s'y étale,
+      // ce qui creuse le contraste au lieu de simplement tout noircir.
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        roughnessFactor = clamp(roughnessFactor + cav * uCavityRough, 0.0, 1.0);`,
+      )
+      // Liseré des taillants.
+      //
+      // Un terme par sommet serait trop grossier : sur ce maillage CAO les
+      // facettes de la tête font des dizaines de pixels, et l'arête baverait
+      // sur toute la facette. On détecte donc la cassure de normale en espace
+      // écran — fwidth donne un trait d'un ou deux pixels, quelle que soit la
+      // densité du maillage, exactement comme sur l'enregistrement.
+      //
+      // vRidge ne sert plus qu'à distinguer les arêtes saillantes des coutures
+      // rentrantes, qui ne s'allument pas sur la référence. Et le terme de
+      // Fresnel fait que le fil s'allume surtout de biais : comme il dépend de
+      // l'angle de vue, l'effet s'anime tout seul pendant que le foret tourne.
+      .replace(
+        '#include <opaque_fragment>',
+        `vec3 edgeN = normalize(vNormal);
+        float breakN = clamp(length(fwidth(edgeN)) * uEdgeWidth, 0.0, 1.0);
+        float convex = mix(0.25, 1.0, clamp(vRidge * 2.0, 0.0, 1.0));
+        float fres = pow(1.0 - clamp(dot(edgeN, normalize(vViewPosition)), 0.0, 1.0), uEdgePower);
+        outgoingLight += uEdgeColor * (breakN * convex * mix(0.35, 1.0, fres) * uEdge);
+        #include <opaque_fragment>`,
+      )
+  }
+  material.needsUpdate = true
+}
+
+/* ---------- Le foret ---------- */
+
+// Acier poli : le .glb ne porte aucune texture, le PBR est réglé à la main.
+//
+// L'irisation réglée dans Blender (Layer Weight → rampe) ne traverse pas le
+// glTF, qui ne transporte que des constantes PBR. On la refait ici avec
+// l'irisation en couche mince de MeshPhysicalMaterial : physiquement juste, et
+// comme elle est pilotée par l'angle de vue elle se concentre d'elle-même sur
+// les tranches et les arêtes des hélices.
+const steel = {
+  color: 0x8d9298,
+  metalness: 0.96,
+  roughness: 0.16,
+  envMapIntensity: 2.55,
+  iridescence: 0.17,
+  iridescenceIOR: 1.8,
+  filmThickness: 160, // nm — teinte de l'irisation
+}
+
+// Deux niveaux, et pas un seul : le pivot porte la pose (position et
+// inclinaison), le « spinner » la rotation du foret sur son propre axe.
+// Empilés sur un même objet, les angles d'Euler feraient tourner le foret
+// autour de l'axe Y du monde une fois qu'il est couché — ici l'axe reste
+// celui de l'outil.
+//
+// Trois forets : celui de la maquette, et deux autres. Ils partagent l'acier
+// — ce sont les mêmes outils — et tout le reste leur est propre : place dans
+// le cadre, profondeur, échelle, pose et régime de rotation. Le foret avant
+// est le plus en avant sur Z (3, contre 1,96 et 1,55) et le plus petit à
+// l'échelle : c'est la perspective qui le grossit, et c'est ce qui ne laisse
+// voir que sa tête. Les deux autres, plus en retrait, passent donc derrière.
+
+// Quatre chapitres : le héros, puis une section par foret. Le quatrième est
+// la plaquette carbure — le 6 taillants sort par la gauche, les faisceaux
+// reviennent au centre, et une seconde instance du 4 taillants entre par le
+// coin bas-droite.
+const CHAPTERS = 4
+
+const drills = []
+const drillMaterials = [] // tous forets confondus : le GUI règle l'acier d'un bloc
+const drillMeshes = []
+
+// Ce qui n'est pas réglable : le fichier, et lequel cadence la chorégraphie.
+//
+// Deux entrées peuvent viser le même fichier : `carbure` est une seconde
+// instance du foret 4 taillants, posée ailleurs et à une autre échelle. Elle
+// ne coûte ni téléchargement ni géométrie supplémentaires — voir loadModel.
+const DRILL_MODELS = {
+  avant: { url: '/models/foret-335M2000-340.glb', primary: true },
+  fond1: { url: '/models/foret-335M3000.glb' },
+  fond2: { url: '/models/foret-335M3200-540.glb' },
+  carbure: { url: '/models/foret-335M2000-340.glb' },
+}
+
+/**
+ * Le .glb, chargé une seule fois par fichier.
+ *
+ * Deux forets peuvent partager un modèle sans partager leur scène : le
+ * clonage ne duplique que les nœuds, la géométrie restant la même mémoire
+ * GPU. Ce qui se duplique, ce sont les matériaux — et c'est voulu : chaque
+ * foret s'allume et s'éteint pour son propre compte.
+ */
+const modelCache = new Map()
+
+function loadModel(url) {
+  if (!modelCache.has(url)) {
+    modelCache.set(url, new Promise((resolve) => new GLTFLoader().load(url, resolve)))
+  }
+  return modelCache.get(url)
+}
+
+/**
+ * @param {string} key  clé dans settings.drills — c'est là que vivent tous
+ *                      les réglages propres au foret, et c'est de là qu'ils
+ *                      partent à l'export JSON.
+ * @returns {object} l'entrée, utilisable avant même la fin du chargement
+ */
+function createDrill(key) {
+  const cfg = settings.drills[key]
+  const { url, primary = false } = DRILL_MODELS[key]
+
+  const pivot = new THREE.Group()
+  pivot.position.z = cfg.z
+  scene.add(pivot)
+
+  const spinner = new THREE.Group()
+  pivot.add(spinner)
+
+  // Masqué tant que son étape n'est pas révélée : voir la section Révélation.
+  pivot.visible = false
+
+  // `enter` est la course d'entrée au chargement, en % de viewport. Elle vit
+  // sur l'entrée et non dans cfg : c'est de l'animation, elle n'a rien à faire
+  // dans les réglages exportés.
+  // Il n'y a pas de pendant à la sortie : les forets décoratifs ne quittent
+  // plus le cadre en bougeant, ils s'éteignent sur place.
+  const entry = {
+    key, url, primary, cfg, pivot, spinner,
+    // Celui du premier chapitre : déjà en place au repos, c'est lui qui joue
+    // les trois temps de la bascule. `primary` ci-dessus cadence le
+    // chargement — deux rôles différents, deux noms.
+    hero: cfg.chapter === 1,
+    materials: [], spin: 0, enter: 0, flat: 0, glide: 0, top: 0,
+    // `reveal` est la montée du chargement, `dim` l'extinction au changement
+    // de section. L'aspect du foret est leur produit : deux horloges qui ne
+    // se connaissent pas, et qu'une seule écriture par image réconcilie.
+    reveal: 0, dim: 1, glow: -1, gone: false, wasGone: false,
+    pass: 0, axial: 0, leave: 0,
+    poseRoll: 0, posePitch: 0,
+  }
+  drills.push(entry)
+
+  loadModel(url).then((gltf) => {
+    // Le clone, jamais l'original : la suite le redresse et le recentre, et
+    // deux forets bâtis sur le même fichier se marcheraient dessus.
+    const model = gltf.scene.clone(true)
+
+    model.traverse((o) => {
+      if (!o.isMesh) return
+      o.castShadow = settings.shadows // re-synchronisé par setShadows au besoin
+      o.receiveShadow = true
+      drillMeshes.push(o)
+
+      // Le loader produit du MeshStandardMaterial ; l'irisation n'existe que
+      // sur MeshPhysicalMaterial, d'où la conversion.
+      const m = new THREE.MeshPhysicalMaterial({
+        color: steel.color,
+        metalness: steel.metalness,
+        roughness: steel.roughness,
+        envMapIntensity: steel.envMapIntensity,
+        iridescence: steel.iridescence,
+        iridescenceIOR: steel.iridescenceIOR,
+        iridescenceThicknessMinimum: 100,
+        iridescenceThicknessMaximum: steel.filmThickness,
+      })
+      // La géométrie est partagée entre clones : le terme de cavité y est
+      // déjà, et le recalculer coûterait pour rien.
+      if (!o.geometry.getAttribute('aCavity')) computeCavity(o.geometry)
+      applyCavity(m)
+      // Départ au noir : sur un métal la couleur de base est la réflectance,
+      // donc un foret noir ne renvoie rien. Il émerge en se rallumant, sans
+      // passer par la transparence — qui ferait un très mauvais effet sur une
+      // pièce chromée.
+      m.color.setHex(0x000000)
+      m.envMapIntensity = 0
+      // L'irisation est une couche mince : elle colore même une base noire, et
+      // le foret virerait au bleu-violet le temps de la montée. Elle monte avec
+      // le reste.
+      m.iridescence = 0
+      o.material.dispose()
+      o.material = m
+      entry.materials.push(m)
+      drillMaterials.push(m)
+    })
+
+    // Debout : on redresse selon l'axe le plus long du modèle brut.
+    const raw = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3())
+    if (raw.x > raw.y && raw.x >= raw.z) model.rotation.z = -Math.PI / 2
+    else if (raw.z > raw.y) model.rotation.x = Math.PI / 2
+
+    const box = new THREE.Box3().setFromObject(model)
+    const size = box.getSize(new THREE.Vector3())
+    model.position.sub(box.getCenter(new THREE.Vector3()))
+
+    // Le modèle est redressé le long de l'axe Y local : c'est donc autour de
+    // Y, à l'intérieur du spinner, que « fraise » le foret.
+    spinner.add(model)
+    spinner.scale.setScalar(1 / Math.max(size.x, size.y, size.z))
+    applyDrillScale(entry)
+
+    // Le premier foret cadence la chorégraphie ; les suivants, plus lourds,
+    // ne doivent pas la retenir — ils s'allument à leur arrivée, à leur tour.
+    if (primary) markLoaded('model')
+    onLoaded('model', () => igniteDrill(entry))
+  })
+
+  return entry
+}
+
+
+/* ---------- Lasers ----------
+
+   Dans la maquette, les traits néon jaunes sont un SVG plat. Ici ce sont de
+   vrais objets de la scène, peints juste après le béton et avant les forets :
+   ils passent donc toujours derrière l'outil, qui les occulte.
+
+   L'ordre ne vient plus de leur profondeur. Posés à z = 0,6, ils étaient
+   devant le béton mais le foret de présentation, lui, s'étend de z = −18 à
+   z = +3 : les faisceaux lui passaient donc devant sur toute la part de son
+   corps située au-delà de 0,6. On les voyait couper l'outil en travers.
+
+   D'où `transparent: false` : ce drapeau ne décide pas du mélange — c'est
+   `blending` qui s'en charge, et l'additif reste entier — mais de la liste
+   de rendu. Hors de la passe transparente, qui vient après tous les opaques,
+   les faisceaux retrouvent un `renderOrder` qui compte, et se placent entre
+   le mur et les forets. Sans écrire la profondeur, pour ne rien occulter.
+
+   Chaque faisceau est un quad en mélange additif. La coupe transversale est
+   une somme de trois gaussiennes, qui reprend les trois flous empilés du SVG
+   (σ 5, 20 et 30) : un cœur net presque blanc et deux halos ambrés.         */
+
+const LASER_Z = 0.6
+
+// Entre le mur et les forets, dans l'ordre de peinture.
+const LASER_ORDER = -0.5
+
+// La pose de repos des faisceaux, quand aucune transition n'est engagée.
+const LASER_REST = { x: 0, y: 0, flip: 0 }
+
+// Extrémités reprises du SVG de la maquette, ramenées en coordonnées
+// normalisées (-1..1) dans le cadre du héros — c'est ce cadre, et non la
+// fenêtre, qui sert de référence, exactement comme dans Figma.
+const LASER_LINES = [
+  { a: [0.134, -1.062], b: [1.292, 1.568] }, // « Line 11 »
+  { a: [0.431, -1.328], b: [1.213, 1.254] }, // « Line 12 »
+]
+
+// Les traits sortent du cadre dans la maquette : on prolonge chaque segment
+// pour qu'aucune extrémité ne soit visible à l'écran.
+const LASER_OVERSHOOT = 0.8
+
+const laserUniforms = {
+  uCore: { value: new THREE.Color(0xf8ff99) },
+  uGlow: { value: new THREE.Color(0xffe77a) },
+  uIntensity: { value: 0 }, // rallumé par la révélation
+  uCoreWidth: { value: 0.018 },
+}
+
+const laserMaterial = new THREE.ShaderMaterial({
+  uniforms: laserUniforms,
+  transparent: false, // voir plus haut : c'est la liste de rendu qui est en jeu
+  blending: THREE.AdditiveBlending,
+  depthTest: false, // peints sur le béton, quoi qu'il arrive
+  depthWrite: false, // additif : deux faisceaux qui se croisent s'additionnent
+  side: THREE.DoubleSide,
+  toneMapped: false, // un néon doit saturer, pas être ramené par l'ACES
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform vec3 uCore;
+    uniform vec3 uGlow;
+    uniform float uIntensity;
+    uniform float uCoreWidth;
+    varying vec2 vUv;
+
+    float gauss(float d, float w) { return exp(-(d * d) / (w * w)); }
+
+    void main() {
+      // d : distance à l'axe du faisceau, en demi-largeurs du quad.
+      float d = (vUv.y - 0.5) * 2.0;
+
+      // Les trois rayons reprennent le rapport des flous du SVG (σ 5, 20, 30)
+      // rapporté à l'épaisseur du trait lui-même.
+      float core  = gauss(d, uCoreWidth);
+      float halo  = gauss(d, uCoreWidth * 9.0);
+      float bloom = gauss(d, uCoreWidth * 15.0);
+
+      vec3 col = uCore * core + uGlow * (halo * 0.38 + bloom * 0.13);
+      float alpha = clamp(core + halo * 0.38 + bloom * 0.13, 0.0, 1.0);
+
+      // Fondu aux deux bouts, pour que le quad n'ait pas de fin franche.
+      float ends = smoothstep(0.0, 0.12, vUv.x) * smoothstep(1.0, 0.88, vUv.x);
+
+      gl_FragColor = vec4(col * uIntensity * ends, alpha * ends);
+    }
+  `,
+})
+
+const laserGroup = new THREE.Group()
+laserGroup.position.z = LASER_Z
+scene.add(laserGroup)
+
+const lasers = LASER_LINES.map(() => {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), laserMaterial)
+  // Entre le mur (-1) et les forets (0). L'ordre ne s'hérite pas du groupe :
+  // three.js lit celui de chaque objet rendu.
+  m.renderOrder = LASER_ORDER
+  laserGroup.add(m)
+  return m
+})
+
+/**
+ * Un point du cadre du héros (normalisé -1..1) vers les unités du monde, dans
+ * le plan z = depth. Passer par le rectangle réel du cadre DOM plutôt que par
+ * la fenêtre garantit que les lasers restent calés sur la maquette quelle que
+ * soit la largeur disponible.
+ */
+function frameToWorld(nx, ny, rect, depth) {
+  const px = rect.left + ((nx + 1) / 2) * rect.width
+  const py = rect.top + ((1 - ny) / 2) * rect.height
+
+  const ndcX = (px / window.innerWidth) * 2 - 1
+  const ndcY = -((py / window.innerHeight) * 2 - 1)
+
+  // La perspective resserre le champ à mesure qu'on s'approche de l'œil.
+  const halfH = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * (camera.position.z - depth)
+  const halfW = halfH * camera.aspect
+
+  return new THREE.Vector2(ndcX * halfW, ndcY * halfH)
+}
+
+// Étirement courant des faisceaux, lissé image par image dans la boucle.
+let laserSweep = 0
+
+// Le rectangle du cadre, recalculé au resize seulement : layoutLasers tourne
+// à chaque image, et un getBoundingClientRect par image forcerait un recalcul
+// de mise en page à chaque fois.
+//
+// Il est déduit du repère homothétique (voir readStage) et non mesuré sur le
+// DOM : les lasers appartiennent à la même composition que les forets, ils
+// doivent donc suivre le même cadrage. En mise en page empilée, le cadre DOM
+// devient une colonne haute et étroite — les faisceaux s'y redresseraient à
+// la verticale et quitteraient les forets.
+let frameRect = null
+
+// Le cadre de la maquette dans le viewport de référence.
+const REF_FRAME = { x: 57, y: 81, w: 1398, h: 638 }
+
+function readFrameRect() {
+  frameRect = {
+    left: stage.left + REF_FRAME.x * stage.scale,
+    top: stage.top + REF_FRAME.y * stage.scale,
+    width: REF_FRAME.w * stage.scale,
+    height: REF_FRAME.h * stage.scale,
+  }
+}
+
+/**
+ * Repositionne les faisceaux.
+ *
+ * `pose` est leur place du moment : glissement dans le cadre, et sens de la
+ * diagonale. `flip` retourne les ordonnées — la diagonale montante devient
+ * descendante, et les faisceaux prennent le cadre à contre-sens. Entre les
+ * deux, le mélange les fait basculer d'un sens à l'autre.
+ */
+function layoutLasers(sweep = 0, pose = LASER_REST) {
+  if (!frameRect) return
+
+  const { x: dx, y: dy, flip } = pose
+
+  LASER_LINES.forEach((line, i) => {
+    const ay = lerp(line.a[1], -line.a[1], flip)
+    const by = lerp(line.b[1], -line.b[1], flip)
+    const a = frameToWorld(line.a[0] - sweep + dx, ay + dy, frameRect, LASER_Z)
+    const b = frameToWorld(line.b[0] + dx, by + dy, frameRect, LASER_Z) // ancre
+
+    const dir = b.clone().sub(a)
+    const len = dir.length() * (1 + LASER_OVERSHOOT * 2)
+    const mid = a.clone().add(b).multiplyScalar(0.5)
+
+    const mesh = lasers[i]
+    mesh.position.set(mid.x, mid.y, 0)
+    mesh.rotation.z = Math.atan2(dir.y, dir.x)
+    // Largeur exprimée en fraction de la hauteur du champ, corrigée par
+    // l'homothétie : le halo s'épaissit et s'affine avec la composition au
+    // lieu de garder une épaisseur fixe à l'écran.
+    mesh.scale.set(len, settings.laserWidth * viewHeight * stageFit(), 1)
+  })
+}
+
+
+/* ---------- Réglages ---------- */
+
+const settings = {
+  // Rendu
+  exposure: 1.15,
+  pixelRatio: Math.min(window.devicePixelRatio, 2),
+  // HDRI
+  hdri: '512 px (391 Ko gzip)',
+  envIntensity: 1.0,
+  envRotation: 0,
+  // Soleil
+  sunIntensity: 26,
+  sunColor: '#fff1dd',
+  sunDistance: 2.2,
+  sunDecay: 1.4,
+  laziness: 0.034,
+  ambientIntensity: 1.08,
+  shadows: false,
+  wallShadow: false,
+  // Béton
+  concreteColor: '#9a9a9e',
+  roughness: 0.91,
+  normalScale: 0.35,
+  grain: 0.52,
+  wallEnv: 0,
+  // Le groupe : ce qui déplace, met à l'échelle et entraîne les trois forets
+  // ensemble. Chaque foret y ajoute ensuite son propre écart.
+  drillVisible: true,
+  groupX: 147.4, // en % du viewport, voir placeDrill
+  groupY: 143.3,
+  groupScale: 12.32,
+  // Rapprochement du centre au passage de la souris, en % de viewport. Le
+  // déplacement se fait le long de la droite qui joint le foret au centre du
+  // cadre : il est donc diagonal, et chaque foret a sa propre amplitude.
+  parallax: 7,
+  // L'acier, commun aux trois : ce sont les mêmes outils.
+  drillMetalness: steel.metalness,
+  drillRoughness: steel.roughness,
+  drillEnv: steel.envMapIntensity,
+  drillIridescence: steel.iridescence,
+  drillFilmThickness: steel.filmThickness,
+  // Au repos le foret fraise très doucement — c'est une respiration, pas une
+  // perceuse. La vitesse vient du scroll : le geste de l'utilisateur est ce
+  // qui met l'outil en charge.
+  //
+  // Le gain était à 26, soit vingt-sept fois la base en butée. À ce régime
+  // l'hélice ne se lisait plus, elle clignotait : un geste franc la faisait
+  // tourner plus vite que l'œil ne suit une arête, et la mise en charge se
+  // confondait avec du bruit. Divisé par deux, le foret accélère encore
+  // nettement sous le doigt, mais on voit toujours tourner un outil.
+  //
+  // Un seul réglage pour toute la scène : `cfg.spin` ne fait que doser foret
+  // par foret autour de cette consigne commune.
+  spinSpeed: 0.3,
+  spinScrollBoost: 13,
+  tilt: 0.04,
+  // Cavité
+  cavity: 0.45,
+  cavityContrast: 1.8,
+  cavityRough: 0.35,
+  edge: 0.45,
+  edgePower: 2.0,
+  edgeWidth: 5,
+  edgeColor: '#f0c23a',
+
+  // Les trois forets, chacun indépendant de l'autre. x et y sont des écarts
+  // au groupe, en % du viewport ; scale un facteur sur l'échelle du groupe ;
+  // spin et parallax des facteurs sur la rotation et le rapprochement
+  // communs. Les poses ne sont plus identiques : trois outils réellement
+  // posés se lisent mieux que trois copies d'un seul.
+  // `chapter` est la section où le foret tient la vedette : il y arrive
+  // pendant ce chapitre, et s'en va pendant le suivant. Celui du chapitre 1
+  // est à part — c'est lui qui est déjà là au repos, et qui joue les trois
+  // temps de la bascule ; les autres arrivent par la droite, déjà dans l'axe.
+  //
+  // `vue` est sa place une fois de face, dans le même vocabulaire que les
+  // stations : pointe en % du repère, profondeur du pivot, échelle relative.
+  //
+  // `stacked` est la pose de rechange des appareils verticaux : sous 900px la
+  // diagonale de la maquette n'a plus la place de se déployer, les trois
+  // outils se redressent et s'étalent en éventail au bas de l'écran, pointes
+  // en l'air. x, y et scale s'y lisent dans le même repère de référence.
+  drills: {
+    avant: {
+      visible: true, chapter: 1,
+      x: 3.5, y: 9, z: 3, scale: 0.65,
+      pitch: 0.418407346410207, roll: 1.00840734641021, yaw: 0.738407346410207,
+      spin: 1, parallax: 1,
+      stacked: { x: 89, y: 142.5, scale: 0.4, pitch: 0.1, roll: 0.08 },
+      vue: { x: 33.012, y: 47.973, z: -0.46, scale: 0.8, pitch: -1.586, roll: -2.971 },
+      vueStacked: { x: 78, y: 65, z: -0.46, scale: 0.95, pitch: -1.586, roll: -2.971 },
+    },
+    fond1: {
+      visible: true, chapter: 2,
+      x: -17, y: -4.5, z: 1.96, scale: 0.64,
+      pitch: 0.468407346410207, roll: 1.14840734641021, yaw: 1.94,
+      spin: 1.76, parallax: 0.62,
+      stacked: { x: 76.5, y: 143.5, scale: 0.5, pitch: 0.12, roll: 0.2 },
+      vue: { x: 69, y: 48.25, z: -7.36, scale: 1.73, pitch: -1.586, roll: 2.919 },
+      vueStacked: { x: 75, y: 65, z: -2.5, scale: 1, pitch: -1.586, roll: 2.919 },
+    },
+    fond2: {
+      visible: true, chapter: 3,
+      x: -14.5, y: -24.5, z: 1.55, scale: 0.68,
+      pitch: 0.408407346410207, roll: 0.868407346410207, yaw: 3.41,
+      spin: 1.56, parallax: 1.8,
+      stacked: { x: 73.5, y: 130.5, scale: 0.45, pitch: 0.15, roll: 0.34 },
+      // Le texte de cette section est à droite : le foret repasse donc à
+      // gauche, et son axe vise la caméra depuis ce côté-là — d'où le roll
+      // de signe opposé à celui de la section précédente.
+      vue: { x: 33, y: 48.25, z: -7.36, scale: 1.73, pitch: -1.586, roll: -2.909 },
+      vueStacked: { x: 30, y: 65, z: -2.5, scale: 1, pitch: -1.586, roll: -2.909 },
+    },
+    // La plaquette carbure. Seconde instance du 4 taillants — même fichier,
+    // autre rôle : il revient en gros plan, de biais, pour qu'on lise la
+    // plaquette elle-même et non la silhouette de l'outil.
+    //
+    // `decor: false` : il n'appartient pas au visuel d'accueil. Les trois
+    // autres y sont posés en fond perdu et s'éteignent en le quittant ; lui
+    // n'existe qu'à partir de son chapitre. Sa pose ci-dessous n'est donc
+    // qu'un point de départ hors cadre, pas une place dans la composition.
+    //
+    // `aim: false` : les forets du rail alignent leur axe sur le rayon visuel
+    // pour ne montrer que leur tête pendant la traversée. Celui-ci arrive de
+    // biais et c'est tout le propos — la visée lui redresserait l'axe vers
+    // l'œil et effacerait l'inclinaison de la maquette. Il entre par le coin,
+    // en diagonale : sa trajectoire ne traverse pas le cadre, elle y entre.
+    carbure: {
+      visible: true, chapter: 4, decor: false, aim: false, settle: true,
+      x: 150, y: 150, z: 1.55, scale: 0.6,
+      pitch: 0.441, roll: 0.919, yaw: 0.9,
+      spin: 1.2, parallax: 0,
+      stacked: { x: 150, y: 150, scale: 0.6, pitch: 0.441, roll: 0.919 },
+      // Le coin supérieur droit, hors cadre : il descend vers sa place au
+      // lieu de monter dessus. Le corps traîne en bas à droite de la pointe —
+      // c'est le sens de son axe —, donc il suit la pointe par l'extérieur du
+      // cadre au lieu de le balayer.
+      entree: { x: 158, y: -62 },
+      entreeStacked: { x: 170, y: -75 },
+      // La pointe sort de l'écran de 15°, le corps fuit derrière : on voit
+      // l'outil presque de profil, mais pointé vers nous. C'est ce qui
+      // distingue le gros plan du passage en travers.
+      //
+      // L'angle ne peut pas monter beaucoup plus. La longueur se traduit
+      // alors en profondeur, et à cette échelle la queue repasse derrière
+      // l'œil : mesuré à 30° de fuite, elle atteignait z = +5,7 pour une
+      // caméra à z = 6, et la projection explosait. Ici la queue reste à
+      // z = −9, la pointe à z = −3.
+      vue: { x: 57, y: 52.1, z: -6, scale: 2.6, pitch: 0.441, roll: 0.919 },
+      vueStacked: { x: 50, y: 58, z: -6, scale: 1.7, pitch: 0.441, roll: 0.919 },
+    },
+  },
+
+  // Transition au scroll. Le fond et les lasers ne bougent pas : seuls les
+  // forets de fond se redressent (pitch et roll ramenés à zéro) puis montent
+  // hors du cadre, le long de leur propre axe une fois debout.
+  // Pixels de défilement par chapitre. La course en compte deux : le héros
+  // vers la section 2, puis la section 2 vers la section 3.
+  transitionRange: 900,
+  // Pixels de pause au début de chaque chapitre : après une station, le
+  // défilement ne fait d'abord rien avancer. Avec la part scrubée avant
+  // bascule (`transitionCommit`), c'est ce qui fixe la course morte entre
+  // deux sections : 320 + 0,3 × 900 = 590 px, contre 770 auparavant. Chaque section a ainsi son temps
+  // de lecture au lieu d'être survolée en passant, et le foret monte quand
+  // même en régime sous le doigt — spinBoost consomme le défilement dès le
+  // premier pixel. Cette pause s'ajoute à la course, elle ne la raccourcit pas.
+  transitionHold: 320,
+  // Part du chapitre que l'utilisateur scrube avant que l'animation ne prenne
+  // la main et ne se joue seule jusqu'au bout.
+  transitionCommit: 0.3,
+  // Vitesse maximale de la transition, en fraction de la course par seconde :
+  // elle ne peut pas se jouer en moins de 1 / cette valeur.
+  transitionSpeed: 0.38,
+  // Souplesse de l'approche : part de l'écart restant rattrapée à chaque
+  // image. Plus c'est bas, plus la transition se pose longuement sur sa
+  // station au lieu d'y arriver franchement.
+  transitionEase: 0.055,
+  // Nerf de la courbe : la pente qu'elle atteint en son milieu. Bas, le
+  // mouvement est égal et posé ; haut, il s'élance au centre et se pose plus
+  // doucement aux deux bouts. 3 retrouve la cubique d'origine.
+  transitionPunch: 2.4,
+  // Fenêtre d'extinction des forets décoratifs, en part du premier chapitre.
+  // Tôt et court : ils libèrent le cadre pour la bascule du héros.
+  decorFadeFrom: 0.06,
+  decorFadeTo: 0.42,
+
+  // Les deux stations de la chorégraphie, relevées à l'écran avec le bouton
+  // « copier la transform du moment » plutôt que calculées : c'est l'œil qui
+  // décide d'un cadrage, pas une formule.
+  //
+  // `x` et `y` sont la place de la **pointe** dans le viewport de référence —
+  // c'est elle qu'on suit du regard, pas le centre de l'outil. `z` est la
+  // profondeur du pivot, et `scale` son échelle relative au groupe, dans le
+  // même vocabulaire que les poses.
+  //
+  // Les valeurs empilées sont dérivées des larges, faute de relevé sur un
+  // écran haut : même pose, recentrée dans la bande du bas.
+  // Ce qui est commun à tous les chapitres : la station couchée du foret du
+  // héros, et les deux abscisses par lesquelles on sort et on entre. La place
+  // d'arrivée, elle, est propre à chaque foret — voir `vue` ci-dessus.
+  stations: {
+    large: {
+      couche: { x: 37.766, y: 50.831, z: 1, scale: 0.8, pitch: -1.615, roll: 1.566 },
+      sortieX: -160,
+      entreeX: 145,
+    },
+    empile: {
+      couche: { x: 85, y: 65, z: 1, scale: 0.5, pitch: -1.615, roll: 1.566 },
+      sortieX: -60,
+      entreeX: 180,
+    },
+  },
+  // Fenêtre de la course de défilement où la bascule se joue. Elle démarre
+  // après les forets de fond, et finit avec la course : la fiche produit a
+  // besoin d'un foret déjà posé pour venir s'y accrocher.
+  topFrom: 0.15,
+  topTo: 1,
+
+  // Lasers
+  laserVisible: true,
+  laserWidth: 0.225,
+  laserIntensity: 0.76,
+  laserCore: '#f8ff99',
+  laserGlow: '#ffe77a',
+  laserSweep: 0.3,
+  // La pose des faisceaux section par section — l'indice est celui de la
+  // section, 0 pour le héros. `x` et `y` les glissent dans le cadre, en
+  // unités de celui-ci (2 = sa largeur) ; `flip` retourne la diagonale, qui
+  // de montante devient descendante. La section 3 les prend ainsi à
+  // contre-sens de la 2 : à gauche, plongeant vers la droite.
+  laserPoses: [
+    { x: 0, y: 0, flip: 0 },
+    { x: 0.3, y: -0.42, flip: 0 },
+    { x: -1.3, y: -1.15, flip: 1 },
+    // Celle-ci les ramène au centre du cadre : les deux faisceaux, qui se
+    // resserrent vers le haut, y dessinent un triangle.
+    { x: -0.95, y: -0.1, flip: 0 },
+    // Plaquette carbure : le texte passe à gauche, le foret arrive par le
+    // coin bas-droite, et les faisceaux montent entre les deux. Le décalage
+    // amène le milieu de la paire pile au centre du cadre.
+    { x: -0.77, y: -0.11, flip: 0 },
+  ],
+}
+
+// Créés ici, après `settings` : c'est lui qui porte leurs réglages.
+createDrill('avant')
+createDrill('fond1')
+createDrill('fond2')
+createDrill('carbure')
+
+/* ---------- Suivi paresseux du curseur ----------
+
+   Déclaré ici, avant la mise en page : placeDrill lit `current` pour le
+   rapprochement du centre, et il tourne dès le premier rendu.              */
+
+const target = new THREE.Vector2(0, 0)
+const current = new THREE.Vector2(0, 0)
+let hasPointer = false
+
+window.addEventListener('pointermove', (e) => {
+  hasPointer = true
+  target.set(
+    (e.clientX / window.innerWidth - 0.5) * 2,
+    -(e.clientY / window.innerHeight - 0.5) * 2,
+  )
+})
+
+// Replié au chargement : la maquette doit se voir d'abord. Le titre reste
+// cliquable pour tout rouvrir.
+const gui = new GUI({ title: 'Béton & foret', width: 268 })
+gui.close()
+
+const gRender = gui.addFolder('Rendu')
+gRender.add(settings, 'exposure', 0.4, 2.5, 0.01).name('exposition')
+  .onChange((v) => (renderer.toneMappingExposure = v))
+// Le seul vrai levier de charge : la surface à ombrer varie avec le carré de
+// ce nombre. 2 donne le piqué d'un écran à forte densité, 1.5 économise près
+// de la moitié des pixels pour une perte à peine perceptible.
+gRender.add(settings, 'pixelRatio', 1, 2, 0.25).name('densité de pixels')
+  .onChange((v) => {
+    renderer.setPixelRatio(v)
+    resize()
+  })
+
+const gEnv = gui.addFolder('HDRI (réflexions)')
+gEnv.add(settings, 'hdri', ['aucune', ...Object.keys(HDRI_SOURCES)])
+  .name('source').onChange(applyEnvironment)
+gEnv.add(settings, 'envIntensity', 0, 4, 0.01).name('intensité')
+  .onChange((v) => (scene.environmentIntensity = v))
+gEnv.add(settings, 'envRotation', 0, Math.PI * 2, 0.01).name('rotation')
+  .onChange((v) => scene.environmentRotation.set(0, v, 0))
+
+const gSun = gui.addFolder('Soleil')
+gSun.add(settings, 'sunIntensity', 0, 120, 0.5).name('intensité')
+gSun.addColor(settings, 'sunColor').name('couleur')
+  .onChange((v) => sun.color.set(v))
+gSun.add(settings, 'sunDistance', 0.4, 6, 0.05).name('éloignement')
+gSun.add(settings, 'sunDecay', 0.5, 3, 0.01).name('atténuation')
+  .onChange((v) => (sun.decay = v))
+gSun.add(settings, 'laziness', 0.002, 0.2, 0.001).name('paresse (lerp)')
+// Le foret reçoit ses propres ombres : c'est cette passe qui creuse les
+// hélices. Que le béton les reçoive ou non est une décision séparée — l'ombre
+// portée au mur est large et molle, le soleil étant proche et ponctuel.
+gSun.add(settings, 'shadows').name('auto-ombrage du foret').onChange(setShadows)
+gSun.add(settings, 'wallShadow').name('ombre portée sur le béton')
+  .onChange((v) => {
+    wall.receiveShadow = v
+    wallMaterial.needsUpdate = true
+    renderer.shadowMap.needsUpdate = true
+  })
+gSun.add(settings, 'ambientIntensity', 0, 2, 0.01).name('ambiante')
+  .onChange((v) => (ambient.intensity = v))
+
+const gWall = gui.addFolder('Béton')
+gWall.addColor(settings, 'concreteColor').name('teinte')
+  .onChange((v) => wallMaterial.color.set(v))
+gWall.add(settings, 'roughness', 0.2, 1, 0.01).name('rugosité')
+  .onChange((v) => (wallMaterial.roughness = v))
+gWall.add(settings, 'normalScale', 0, 3, 0.01).name('relief')
+  .onChange((v) => wallMaterial.normalScale.set(v, v))
+gWall.add(settings, 'grain', 0.1, 1.5, 0.01).name('densité du grain')
+  .onChange(resize)
+gWall.add(settings, 'wallEnv', 0, 2, 0.01).name('réflexion HDRI')
+  .onChange((v) => (wallMaterial.envMapIntensity = v))
+
+/* ---------- Le groupe ----------
+
+   Trois dossiers plutôt qu'un : ce qui entraîne les trois forets ensemble,
+   l'acier qui leur est commun, puis un dossier par foret pour tout ce qui
+   les sépare.                                                              */
+
+const gGroup = gui.addFolder('Forets — groupe')
+gGroup.add(settings, 'drillVisible').name('visibles')
+  .onChange((v) => drills.forEach((d) => (d.pivot.visible = v && d.cfg.visible)))
+gGroup.add(settings, 'groupX', -100, 300, 0.1).name('position X (% viewport)')
+gGroup.add(settings, 'groupY', -100, 300, 0.1).name('position Y (% viewport)')
+gGroup.add(settings, 'groupScale', 0.5, 20, 0.01).name('échelle')
+  .onChange(() => drills.forEach(applyDrillScale))
+gGroup.add(settings, 'spinSpeed', 0, 2, 0.01).name('rotation (base)')
+gGroup.add(settings, 'spinScrollBoost', 0, 40, 0.5).name('accélération au scroll')
+gGroup.add(settings, 'transitionRange', 200, 3000, 50).name('course de transition (px)')
+gGroup.add(settings, 'transitionHold', 0, 2000, 25).name('pause par section (px)')
+gGroup.add(settings, 'transitionCommit', 0.05, 0.9, 0.01).name('part scrubée avant bascule')
+gGroup.add(settings, 'transitionSpeed', 0.1, 4, 0.05).name('vitesse max (course/s)')
+gGroup.add(settings, 'transitionEase', 0.01, 0.2, 0.005).name('souplesse de l’approche')
+gGroup.add(settings, 'transitionPunch', 1.5, 4, 0.1).name('nerf de la courbe')
+gGroup.add(settings, 'decorFadeFrom', 0, 0.9, 0.01).name('décor : début extinction')
+gGroup.add(settings, 'decorFadeTo', 0.05, 1, 0.01).name('décor : fin extinction')
+
+// L'écran d'arrivée. Les curseurs ne montrent leur effet qu'une fois la
+// course de défilement engagée — à l'arrêt, le foret est encore dans sa pose.
+const gTop = gui.addFolder('Transition — stations')
+gTop.close()
+gTop.add(settings, 'topFrom', 0, 1, 0.01).name('début (0..1)')
+gTop.add(settings, 'topTo', 0, 1, 0.01).name('fin (0..1)')
+
+// Un dossier par station : les mêmes six mesures que le relevé du bouton
+// « copier la transform du moment », pour qu'on puisse y reverser ce qu'on
+// vient de cadrer à l'écran sans traduction.
+const STATION_LABELS = {
+  'large.couche': 'couché (large)',
+  'empile.couche': 'couché (empilé)',
+}
+
+for (const [path, label] of Object.entries(STATION_LABELS)) {
+  const [layout, step] = path.split('.')
+  const st = settings.stations[layout][step]
+  const gS = gTop.addFolder(label)
+  gS.close()
+  gS.add(st, 'x', -50, 150, 0.1).name('pointe X (%)')
+  gS.add(st, 'y', -50, 150, 0.1).name('pointe Y (%)')
+  gS.add(st, 'z', -6, 5, 0.01).name('profondeur du pivot')
+  gS.add(st, 'scale', 0.05, 4, 0.01).name('échelle relative')
+  gS.add(st, 'pitch', -Math.PI, Math.PI, 0.001).name('axe X (bascule)')
+  gS.add(st, 'roll', -Math.PI, Math.PI, 0.001).name('axe Z (rotation)')
+}
+
+// Les deux abscisses du second chapitre : par où l'un sort, par où l'autre
+// entre. Le reste de leur pose est celui de la station « axe ».
+for (const layout of ['large', 'empile']) {
+  const st = settings.stations[layout]
+  const gX = gTop.addFolder(`entrées / sorties (${layout})`)
+  gX.close()
+  gX.add(st, 'sortieX', -200, 50, 1).name('sortie du premier (%)')
+  gX.add(st, 'entreeX', 50, 250, 1).name('entrée du second (%)')
+}
+gGroup.add(settings, 'tilt', 0, 0.6, 0.01).name('inclinaison / souris')
+gGroup.add(settings, 'parallax', 0, 40, 0.5).name('rapprochement / souris')
+
+const gSteel = gui.addFolder('Acier (commun)')
+gSteel.add(settings, 'drillMetalness', 0, 1, 0.01).name('métal')
+  .onChange((v) => drillMaterials.forEach((m) => (m.metalness = v)))
+gSteel.add(settings, 'drillRoughness', 0, 1, 0.01).name('rugosité')
+  .onChange((v) => drillMaterials.forEach((m) => (m.roughness = v)))
+gSteel.add(settings, 'drillEnv', 0, 4, 0.01).name('réflexion HDRI')
+  .onChange((v) => drillMaterials.forEach((m) => (m.envMapIntensity = v)))
+gSteel.add(settings, 'drillIridescence', 0, 1, 0.01).name('irisation')
+  .onChange((v) => drillMaterials.forEach((m) => (m.iridescence = v)))
+gSteel.add(settings, 'drillFilmThickness', 100, 1200, 10).name('teinte de l’irisation')
+  .onChange((v) => drillMaterials.forEach((m) => (m.iridescenceThicknessMaximum = v)))
+gSteel.add(settings, 'cavity', 0, 1, 0.01).name('creux (intensité)')
+  .onChange((v) => (cavityUniforms.uCavity.value = v))
+gSteel.add(settings, 'cavityContrast', 0.2, 6, 0.05).name('creux (contraste)')
+  .onChange((v) => (cavityUniforms.uCavityContrast.value = v))
+gSteel.add(settings, 'cavityRough', 0, 1, 0.01).name('creux (rugosité)')
+  .onChange((v) => (cavityUniforms.uCavityRough.value = v))
+gSteel.add(settings, 'edge', 0, 3, 0.01).name('taillants (intensité)')
+  .onChange((v) => (cavityUniforms.uEdge.value = v))
+gSteel.add(settings, 'edgeWidth', 1, 60, 0.5).name('taillants (sensibilité)')
+  .onChange((v) => (cavityUniforms.uEdgeWidth.value = v))
+gSteel.add(settings, 'edgePower', 0.5, 8, 0.1).name('taillants (incidence)')
+  .onChange((v) => (cavityUniforms.uEdgePower.value = v))
+gSteel.addColor(settings, 'edgeColor').name('taillants (teinte)')
+  .onChange((v) => cavityUniforms.uEdgeColor.value.set(v))
+
+// Un dossier par foret : position, pose, échelle, vitesse et amplitude de
+// rapprochement sont propres à chacun. Rien n'est partagé que ce qui est
+// au-dessus.
+const DRILL_LABELS = { avant: 'Foret avant', fond1: 'Foret de fond 1', fond2: 'Foret de fond 2' }
+
+for (const d of drills) {
+  const g = gui.addFolder(DRILL_LABELS[d.key] ?? d.key)
+  if (!d.primary) g.close()
+
+  g.add(d.cfg, 'visible').name('visible')
+    .onChange((v) => (d.pivot.visible = settings.drillVisible && v))
+  g.add(d.cfg, 'chapter', 1, CHAPTERS, 1).name('section où il paraît')
+  g.add(d.cfg, 'x', -250, 150, 0.5).name('écart X (% viewport)')
+  g.add(d.cfg, 'y', -250, 150, 0.5).name('écart Y (% viewport)')
+  g.add(d.cfg, 'z', -0.5, 3, 0.01).name('profondeur')
+    .onChange((v) => (d.pivot.position.z = v))
+  g.add(d.cfg, 'scale', 0.05, 4, 0.01).name('échelle relative')
+    .onChange(() => applyDrillScale(d))
+  // Les trois axes de la pose. Y est porté par le spinner, donc c'est l'axe
+  // propre du foret ; X et Z par le pivot, dans le repère de la scène.
+  g.add(d.cfg, 'pitch', -Math.PI, Math.PI, 0.01).name('axe X (bascule)')
+  g.add(d.cfg, 'yaw', -Math.PI, Math.PI, 0.01).name('axe Y (sur son axe)')
+  g.add(d.cfg, 'roll', -Math.PI, Math.PI, 0.01).name('axe Z (diagonale)')
+  g.add(d.cfg, 'spin', 0, 3, 0.01).name('rotation (facteur)')
+  g.add(d.cfg, 'parallax', 0, 3, 0.01).name('rapprochement (facteur)')
+
+  // La pose des écrans hauts. Elle remplace les réglages ci-dessus sous
+  // 900px ; profondeur, axe Y et facteurs restent communs aux deux poses.
+  // Les curseurs ne bougent rien tant que la fenêtre est large — réduire la
+  // fenêtre sous le point de bascule est la seule façon de les voir agir.
+  // Relève la transform telle qu'elle est à l'instant, animation comprise :
+  // c'est de quoi décrire une étape de la chorégraphie à partir de ce qu'on
+  // voit, au lieu de la déduire des réglages.
+  const label = 'copier la transform du moment'
+  const relever = {
+    copier() {
+      copyToClipboard(relever.__ctrl, label, JSON.stringify(readTransform(d), null, 2))
+    },
+  }
+  relever.__ctrl = g.add(relever, 'copier').name(label)
+
+  // Sa place une fois de face, les deux mises en page. Mêmes six mesures que
+  // le relevé du bouton ci-dessus.
+  for (const [field, label] of [['vue', 'vue de face (large)'], ['vueStacked', 'vue de face (empilé)']]) {
+    const v = d.cfg[field]
+    const gv = g.addFolder(label)
+    gv.close()
+    gv.add(v, 'x', -50, 200, 0.1).name('pointe X (%)')
+    gv.add(v, 'y', -50, 150, 0.1).name('pointe Y (%)')
+    gv.add(v, 'z', -14, 5, 0.01).name('profondeur du pivot')
+    gv.add(v, 'scale', 0.05, 4, 0.01).name('échelle relative')
+    gv.add(v, 'pitch', -Math.PI, Math.PI, 0.001).name('axe X (bascule)')
+    gv.add(v, 'roll', -Math.PI, Math.PI, 0.001).name('axe Z (rotation)')
+  }
+
+  // Le point d'entrée propre, quand le foret en a un : les trois du rail
+  // partent de la station commune, réglée plus haut, et n'en ont pas.
+  for (const [field, label] of [['entree', 'entrée (large)'], ['entreeStacked', 'entrée (empilé)']]) {
+    const e = d.cfg[field]
+    if (!e) continue
+    const ge = g.addFolder(label)
+    ge.close()
+    ge.add(e, 'x', -100, 300, 0.5).name('pointe X (%)')
+    ge.add(e, 'y', -100, 300, 0.5).name('pointe Y (%)')
+  }
+
+  const gs = g.addFolder('pose empilée (< 900px)')
+  gs.close()
+  gs.add(d.cfg.stacked, 'x', -50, 150, 0.5).name('position X (%)')
+  gs.add(d.cfg.stacked, 'y', -50, 150, 0.5).name('position Y (%)')
+  gs.add(d.cfg.stacked, 'scale', 0.05, 4, 0.01).name('échelle relative')
+    .onChange(() => applyDrillScale(d))
+  gs.add(d.cfg.stacked, 'pitch', -Math.PI, Math.PI, 0.01).name('axe X (bascule)')
+  gs.add(d.cfg.stacked, 'roll', -Math.PI, Math.PI, 0.01).name('axe Z (inclinaison)')
+}
+
+const gLaser = gui.addFolder('Lasers')
+gLaser.add(settings, 'laserVisible').name('visibles')
+  .onChange((v) => (laserGroup.visible = v))
+gLaser.add(settings, 'laserWidth', 0.02, 0.6, 0.005).name('largeur du halo')
+  .onChange(layoutLasers)
+gLaser.add(settings, 'laserIntensity', 0, 4, 0.01).name('intensité')
+  .onChange((v) => (laserUniforms.uIntensity.value = v))
+gLaser.addColor(settings, 'laserCore').name('cœur')
+  .onChange((v) => laserUniforms.uCore.value.set(v))
+gLaser.addColor(settings, 'laserGlow').name('halo')
+  .onChange((v) => laserUniforms.uGlow.value.set(v))
+gLaser.add(settings, 'laserSweep', 0, 1.5, 0.01).name('étirement / souris')
+settings.laserPoses.forEach((pose, k) => {
+  const g = gLaser.addFolder(k === 0 ? 'pose — héros' : `pose — section ${k + 1}`)
+  g.close()
+  g.add(pose, 'x', -3, 3, 0.01).name('glissement X')
+  g.add(pose, 'y', -3, 3, 0.01).name('glissement Y')
+  g.add(pose, 'flip', 0, 1, 1).name('diagonale retournée')
+})
+
+/**
+ * Export JSON : l'objet `settings` est la source de vérité (chaque contrôleur
+ * écrit dedans puis répercute sur la scène), donc un simple stringify suffit.
+ */
+/**
+ * Copie un texte, et dit sur le bouton lui-même ce qui s'est passé : le
+ * presse-papiers échoue en contexte non sécurisé, et un bouton qui ne répond
+ * rien laisse croire que la copie a eu lieu.
+ */
+function copyToClipboard(ctrl, label, text) {
+  const say = (msg) => {
+    ctrl.name(msg)
+    setTimeout(() => ctrl.name(label), 1800)
+  }
+  navigator.clipboard?.writeText(text).then(
+    () => say('copié ✓'),
+    () => {
+      console.log(text) // contexte non sécurisé ou refus
+      say('copie refusée → voir console')
+    },
+  )
+}
+
+const EXPORT_LABEL = 'copier les réglages (JSON)'
+
+const actions = {
+  copyJSON() {
+    copyToClipboard(actions.__ctrl, EXPORT_LABEL, JSON.stringify(settings, null, 2))
+  },
+}
+actions.__ctrl = gui.add(actions, 'copyJSON').name(EXPORT_LABEL)
+
+applyEnvironment(settings.hdri)
+scene.environmentIntensity = settings.envIntensity
+
+/* ---------- Redimensionnement ---------- */
+
+// Le plan est dimensionné pour couvrir exactement le cadre à z = 0.
+let viewHeight = 1
+let viewWidth = 1
+
+function resize() {
+  const w = window.innerWidth
+  const h = window.innerHeight
+
+  // Avant tout le reste : c'est lui qui donne l'échelle de la composition.
+  readStage()
+
+  renderer.setSize(w, h)
+  camera.aspect = w / h
+  camera.updateProjectionMatrix()
+
+  viewHeight = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * camera.position.z
+  viewWidth = viewHeight * camera.aspect
+  wall.scale.set(viewWidth * 1.05, viewHeight * 1.05, 1)
+
+  // Le grain suit l'homothétie comme le reste : diviser le nombre de
+  // répétitions par le facteur revient à grossir la tuile d'autant.
+  const fit = stageFit()
+  normalMap.repeat.set(
+    (viewWidth * settings.grain) / fit,
+    (viewHeight * settings.grain) / fit,
+  )
+
+  readFrameRect()
+  drills.forEach(applyDrillScale)
+  placeDrill()
+  layoutLasers(laserSweep)
+}
+
+/**
+ * Bascule complète des ombres : la passe d'ombre n'est rendue que si le
+ * rendeur, la lumière et au moins un objet la demandent tous les trois.
+ */
+function setShadows(on) {
+  renderer.shadowMap.enabled = on
+  sun.castShadow = on
+  drillMeshes.forEach((o) => (o.castShadow = on))
+  renderer.shadowMap.needsUpdate = true
+}
+
+/* ---------- Repère homothétique ----------
+
+   Toute la composition est réglée pour une fenêtre Chrome plein écran :
+   1512 × 800, dans laquelle la colonne de droite (`.hero__stage`, celle qui
+   réserve la place des forets) occupe 699 × 638 à partir de (756, 81). Les
+   pourcentages de pose ci-dessous se lisent dans ce viewport de référence,
+   pas dans la fenêtre réelle.
+
+   On ne recalcule pas la règle du CSS : on la relit sur `.hero__stage`. Le
+   rapport entre sa largeur mesurée et ses 699 unités de référence donne
+   l'homothétie, et sa position donne l'origine. Les forets suivent donc le
+   texte au pixel près, y compris quand la mise en page empilée descend la
+   colonne en bas de l'écran — il n'y a rien à synchroniser à la main. */
+
+const lerp = (a, b, k) => a + (b - a) * k
+
+/**
+ * Écart entre deux angles, ramené dans [-π, π] : le chemin le plus court.
+ *
+ * Sans ça, aller de 1,57 à -2,97 radians se fait en -260° alors que les deux
+ * poses ne sont séparées que de 100° — le foret ferait presque un tour
+ * complet, dans le mauvais sens, pour arriver au même endroit.
+ */
+const angleDelta = (a, b) => {
+  const d = (b - a) % (Math.PI * 2)
+  if (d > Math.PI) return d - Math.PI * 2
+  if (d < -Math.PI) return d + Math.PI * 2
+  return d
+}
+
+/** Interpolation d'angles, par le plus court chemin. */
+const lerpAngle = (a, b, k) => a + angleDelta(a, b) * k
+
+/** Le même angle, ramené dans [-π, π] — lisible, et comparable d'un relevé à l'autre. */
+const normalizeAngle = (a) => angleDelta(0, a)
+
+// Tampon réutilisé par placeDrill : un Vector3 par image et par foret ne
+// servirait qu'à nourrir le ramasse-miettes.
+const HEAD_AXIS = new THREE.Vector3()
+const TIP_POS = new THREE.Vector3()
+const POSE_EULER = new THREE.Euler()
+const REST_TIP = new THREE.Vector3()
+const AIM_RAY = new THREE.Vector3()
+const AIM_PIVOT = new THREE.Vector3()
+const AIM_QUAT = new THREE.Quaternion()
+const AIM_UP = new THREE.Vector3(0, 1, 0)
+const REF_POINT = { x: 0, y: 0 }
+const clamp01 = (v) => Math.min(Math.max(v, 0), 1)
+
+/** La courbe de la chorégraphie, dosée par le réglage. */
+const choreoEase = (t) => easePow(t, settings.transitionPunch)
+
+/** Avancement d'un temps de la chorégraphie, adouci, entre deux bornes. */
+const phase = (v, a, b) => choreoEase(clamp01((v - a) / (b - a)))
+
+const REF_VIEW = { w: 1512, h: 800 }
+const REF_STAGE = { x: 756, y: 81, w: 699 }
+
+// Le même point de bascule que la media query du CSS : au-delà, le cadre
+// s'empile et les forets passent sur leur pose `stacked`.
+const stackedQuery = window.matchMedia('(max-width: 900px)')
+let isStacked = stackedQuery.matches
+stackedQuery.addEventListener('change', (e) => {
+  isStacked = e.matches
+  resize()
+})
+
+/** La pose active du foret : celle de la maquette, ou celle des écrans hauts. */
+function pose(d) {
+  return isStacked ? d.cfg.stacked : d.cfg
+}
+
+/** Ce qui est commun aux chapitres, pour la mise en page du moment. */
+function stations() {
+  return isStacked ? settings.stations.empile : settings.stations.large
+}
+
+/** La place du foret une fois de face, selon la mise en page. */
+function vueOf(d) {
+  return isStacked ? d.cfg.vueStacked : d.cfg.vue
+}
+
+/**
+ * D'où le foret entre, pointe en % du repère.
+ *
+ * Par défaut c'est le rail : la station d'entrée commune, à la hauteur de la
+ * place d'arrivée — une translation horizontale, de la droite vers le centre.
+ * Un foret peut avoir le sien, et c'est ce qui permet une entrée par un coin
+ * plutôt que par le côté.
+ */
+function entreeOf(d) {
+  const own = isStacked ? d.cfg.entreeStacked : d.cfg.entree
+  if (own) return own
+  return { x: stations().entreeX, y: vueOf(d).y }
+}
+
+// scale = 1 et origine (0, 0) à la taille de référence.
+let stage = { scale: 1, left: 0, top: 0 }
+
+function readStage() {
+  const rect = document.querySelector('.hero__stage')?.getBoundingClientRect()
+  if (!rect?.width) return // colonne absente : on garde le repère précédent
+
+  const scale = rect.width / REF_STAGE.w
+  stage = {
+    scale,
+    left: rect.left - REF_STAGE.x * scale,
+    top: rect.top - REF_STAGE.y * scale,
+  }
+}
+
+/**
+ * Facteur à appliquer aux tailles exprimées en unités du monde pour qu'elles
+ * gardent la même taille apparente *relative* à la composition.
+ *
+ * Un objet du monde se projette en `monde / viewHeight * innerHeight` pixels.
+ * viewHeight ne dépend que de la caméra, donc à monde constant la taille à
+ * l'écran suit la hauteur de la fenêtre et non l'homothétie. Ce rapport
+ * corrige exactement cet écart, et vaut 1 à la taille de référence.
+ */
+function stageFit() {
+  return (stage.scale * REF_VIEW.h) / window.innerHeight
+}
+
+const tanFov = () => Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)
+
+/** De la place d'un point dans le monde, à la sienne en % du repère. */
+function toRef(v, out) {
+  const halfH = tanFov() * (camera.position.z - v.z)
+  const sx = ((v.x / (halfH * camera.aspect) + 1) / 2) * window.innerWidth
+  const sy = ((1 - v.y / halfH) / 2) * window.innerHeight
+  out.x = ((sx - stage.left) / (REF_VIEW.w * stage.scale)) * 100
+  out.y = ((sy - stage.top) / (REF_VIEW.h * stage.scale)) * 100
+  return out
+}
+
+/** D'un point en % du repère de référence, à sa place dans le monde. */
+function toWorld(px, py, depth, out) {
+  const sx = stage.left + (px / 100) * REF_VIEW.w * stage.scale
+  const sy = stage.top + (py / 100) * REF_VIEW.h * stage.scale
+  const ndcX = (sx / window.innerWidth) * 2 - 1
+  const ndcY = -((sy / window.innerHeight) * 2 - 1)
+
+  // La perspective resserre le champ à mesure qu'on s'approche de l'œil,
+  // d'où la profondeur dans le calcul de la demi-hauteur visible.
+  const halfH = tanFov() * (camera.position.z - depth)
+  return out.set(ndcX * halfH * camera.aspect, ndcY * halfH, depth)
+}
+
+/**
+ * Relève la transform d'un foret telle qu'elle est à l'instant — animation
+ * de transition comprise —, dans le vocabulaire des réglages : pourcentages
+ * du viewport de référence, échelle relative au groupe, angles en radians.
+ *
+ * La pointe et le centre y figurent tous les deux : la pose se cadre sur le
+ * centre, la transition sur la pointe, et c'est selon l'étape qu'on décrit
+ * l'un ou l'autre.
+ */
+function readTransform(d) {
+  const centre = toRef(d.pivot.position, { x: 0, y: 0 })
+  const pointe = toRef(drillTip(d, TIP_POS), { x: 0, y: 0 })
+  const r = (v) => Math.round(v * 1000) / 1000
+
+  return {
+    foret: d.key,
+    empile: isStacked,
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    // Où en est la chorégraphie au moment du relevé.
+    transition: {
+      couche: r(d.flat),
+      glissement: r(d.glide),
+      redressement: r(d.top),
+    },
+    pointe: { x: r(pointe.x), y: r(pointe.y) },
+    centre: { x: r(centre.x), y: r(centre.y) },
+    z: r(d.pivot.position.z),
+    // Échelle relative, comme `scale` dans les réglages : l'échelle du groupe
+    // et l'homothétie de la fenêtre en sont retirées.
+    scale: r(d.pivot.scale.x / (settings.groupScale * stageFit())),
+    pitch: r(normalizeAngle(d.pivot.rotation.x)),
+    roll: r(normalizeAngle(d.pivot.rotation.z)),
+    yaw: r(d.cfg.yaw),
+  }
+}
+
+/** La pointe du foret, dans le monde, telle que sa pose du moment la place. */
+function drillTip(d, out) {
+  return out
+    .copy(d.pivot.position)
+    .addScaledVector(
+      HEAD_AXIS.set(0, 1, 0).applyEuler(d.pivot.rotation),
+      drillHalfLength(d),
+    )
+}
+
+function applyDrillScale(d) {
+  // Trois tailles pour trois temps : celle de la pose, celle du foret couché,
+  // celle de l'arrivée. Les deux mélanges s'enchaînent sur la même valeur.
+  const st = stations()
+  const vue = vueOf(d)
+  let scale = lerp(pose(d).scale, st.couche.scale, d.flat)
+  scale = lerp(scale, vue.scale, d.top)
+  scale = lerp(scale, vue.scale, d.axial)
+  d.pivot.scale.setScalar(settings.groupScale * scale * stageFit())
+}
+
+/** Demi-longueur du foret dans les unités du monde, une fois mis à l'échelle. */
+function drillHalfLength(d) {
+  return 0.5 * d.pivot.scale.x
+}
+
+/**
+ * Pose du foret, en pourcentage du viewport de référence : 0 % à gauche / en
+ * haut, 100 % à droite / en bas, 50 % au centre. Les valeurs sortent largement
+ * de 0..100, le foret étant en fond perdu — son centre tombe hors de l'écran.
+ */
+function placeDrill() {
+  // Rapprochement du centre : 0 quand la souris est en bas à droite, 1 quand
+  // elle est en haut à gauche — la même convention que l'étirement des
+  // lasers, pour que la scène réagisse d'un seul tenant.
+  //
+  // current.y est déjà orienté vers le haut, d'où le signe opposé à X : les
+  // additionner tels quels ferait s'annuler les deux moitiés sur la
+  // diagonale, et le rapprochement ne bougerait plus.
+  const drive = (1 - current.x + (1 + current.y)) / 4
+  const pull = drive * settings.parallax
+  for (const d of drills) {
+    const c = d.cfg
+    const p = pose(d)
+
+    // d.enter est la course d'entrée au chargement : les forets arrivent de
+    // la droite et viennent se poser sur leur position de réglage. Hors
+    // chargement il vaut 0.
+    //
+    // En pose empilée les forets sont déjà posés dans le bas de l'écran :
+    // leur place ne se compte plus depuis le groupe, qui cadre la diagonale
+    // de la maquette, mais directement dans le repère de référence.
+    let px = (isStacked ? 0 : settings.groupX) + p.x + d.enter
+    let py = (isStacked ? 0 : settings.groupY) + p.y
+
+    // Le déplacement se fait vers le centre du cadre, donc en diagonale pour
+    // des forets posés en bas à droite. Chaque foret a son amplitude : le
+    // plus proche bouge le plus, ce qui creuse la profondeur au lieu de
+    // translater le décor en bloc.
+    //
+    // Il continue de jouer pendant la bascule, et c'est volontaire. La pose
+    // sert de station de départ à la chorégraphie, donc l'éteindre déplacerait
+    // cette station de toute son amplitude — j'ai mesuré le saut, il vaut une
+    // bonne soixantaine de pixels. Le laisser vivre ne coûte que la
+    // respiration elle-même, de l'ordre du pixel sur la durée d'une bascule.
+    const dx = 50 - px
+    const dy = 50 - py
+    const len = Math.hypot(dx, dy) || 1
+    px += (dx / len) * pull * c.parallax
+    py += (dy / len) * pull * c.parallax
+
+    // La pose : c'est le centre du foret qui porte le cadrage, le foret étant
+    // en fond perdu — sa pointe tombe où elle tombe.
+    toWorld(px, py, c.z, d.pivot.position)
+
+    // Les forets qui n'ont pas encore de rôle à jouer s'arrêtent là : leur
+    // pose suffit.
+    if (!d.hero && d.axial <= 0) continue
+
+    // La transition, elle, est cadrée de bout en bout sur la pointe : c'est
+    // elle qu'on suit du regard, et un cadrage qui passerait du centre à la
+    // pointe en cours de route ferait repartir le foret en arrière.
+    const st = stations()
+
+    // Le foret se couche là où sa pointe se trouve déjà : sa place de départ
+    // n'est pas un réglage, elle se lit sur la pose. Sans ça la pointe
+    // rejoignait d'abord une station arbitraire — vers la droite, puis vers
+    // le bas — avant de repartir : des déplacements que rien ne justifie à
+    // l'écran, et qui brouillent la lecture du mouvement.
+    //
+    // L'orientation et la demi-longueur sont celles de la **pose**, pas celles
+    // du moment : c'est ce qui tient la pointe immobile pendant que le foret
+    // se couche et se réduit.
+    const poseHalf = 0.5 * settings.groupScale * p.scale * stageFit()
+    REST_TIP.copy(d.pivot.position).addScaledVector(
+      HEAD_AXIS.set(0, 1, 0).applyEuler(POSE_EULER.set(d.posePitch, 0, d.poseRoll)),
+      poseHalf,
+    )
+    const rest = toRef(REST_TIP, REF_POINT)
+
+    // Le premier temps ne fait donc que coucher le foret, sur place ; le
+    // second mène la pointe à la station couchée, le troisième à l'axe. Le
+    // chapitre suivant la fait sortir par la gauche.
+    //
+    // Le second foret, lui, n'a ni temps couché ni redressement : il arrive
+    // de la droite, déjà dans l'axe, et ne fait que rejoindre sa place.
+    const vue = vueOf(d)
+    let tipX
+    let tipY
+    let pivotZ
+    let blend
+
+    if (d.hero) {
+      tipX = lerp(lerp(lerp(rest.x, st.couche.x, d.glide), vue.x, d.top), st.sortieX, d.leave)
+      tipY = lerp(lerp(rest.y, st.couche.y, d.glide), vue.y, d.top)
+      pivotZ = lerp(lerp(c.z, st.couche.z, d.glide), vue.z, d.top)
+      blend = d.flat
+    } else {
+      // L'entrée se fait en deux dimensions, pas seulement en abscisse : les
+      // trois premiers forets viennent du côté droit, à hauteur d'arrivée, et
+      // celui de la plaquette monte du coin. Une seule interpolation, et la
+      // trajectoire est simplement la droite qui joint les deux points.
+      const ent = entreeOf(d)
+      tipX = lerp(lerp(ent.x, vue.x, d.pass), st.sortieX, d.leave)
+      tipY = lerp(ent.y, vue.y, d.pass)
+      pivotZ = vue.z
+      blend = d.axial
+    }
+
+    // De la pointe au pivot : l'axe du foret tel que sa pose courante
+    // l'oriente, multiplié par sa demi-longueur du moment. Il donne aussi la
+    // profondeur à laquelle la pointe se trouve — pointée vers l'œil, elle
+    // est loin devant le pivot, et c'est à cette distance-là que la
+    // perspective doit être calculée.
+    const off = HEAD_AXIS.set(0, 1, 0)
+      .applyEuler(d.pivot.rotation)
+      .multiplyScalar(drillHalfLength(d))
+
+    toWorld(tipX, tipY, pivotZ + off.z, TIP_POS)
+
+    // C'est la pointe qu'on interpole, et le pivot qui s'en déduit — et non
+    // l'inverse. Mélanger les deux positions de pivot laisserait la pointe
+    // dériver pendant que le foret tourne et se réduit : le pivot irait bien
+    // d'un point à l'autre, mais le bout du foret, lui, décrirait sa propre
+    // courbe. Ici la pointe suit exactement le chemin qu'on lui donne.
+    // À l'arrêt comme en transition, la place du foret se déduit toujours de
+    // sa pointe — il n'y a pas de branche qui le poserait autrement. Une
+    // bascule à `flat === 0` le replaçait par son centre alors que sa
+    // rotation, lissée, était encore à mi-chemin : la tête partait hors champ
+    // le temps que l'angle rattrape. Ici tout converge ensemble.
+    TIP_POS.lerpVectors(REST_TIP, TIP_POS, blend)
+
+    d.pivot.position.subVectors(TIP_POS, off)
+
+    // ---- Visée ----
+    //
+    // En pose de présentation le foret pointe vers l'œil : mesuré, les angles
+    // relevés à la main valent la direction pivot→caméra à 0,6° près. Mais
+    // cette orientation n'est juste qu'à la place d'arrivée. Ailleurs sur le
+    // rail, le même angle n'est plus aligné sur le rayon visuel et le corps
+    // s'étale vers le point de fuite — c'est-à-dire vers le centre de
+    // l'écran. Relevé à l'allumage : pointe à 145 %, mais emprise [56 %,
+    // 171 %]. Le foret « apparaissait » au milieu du cadre.
+    //
+    // Reculer la station d'entrée ne soigne pas ça : le corps converge vers
+    // le point de fuite, donc repousser la pointe à 350 % ne gagne que
+    // quelques points — et rend la traversée interminable.
+    //
+    // Ici l'axe suit le rayon pendant tout le trajet. Pivot, pointe et œil
+    // alignés : l'emprise écran se réduit à la tête, où que le foret soit.
+    // À l'arrivée la visée retombe sur la pose relevée, au demi-degré près —
+    // le cadrage final ne bouge donc pas.
+    // Seulement sur le rail. Le héros joue sa bascule avec les angles
+    // relevés à la main, intacts : sa visée n'entre qu'à la sortie, et comme
+    // les deux coïncident à l'arrivée, le raccord ne se voit pas. Les autres
+    // ne font que glisser, donc ils visent tout du long.
+    //
+    // `aim: false` la coupe pour un foret qu'on veut voir de biais : sa pose
+    // d'arrivée n'est pas alignée sur le rayon, et la visée l'y ramènerait.
+    // Il entre alors par un coin, hors cadre — c'est sa trajectoire qui tient
+    // l'emprise écran, là où les autres comptent sur l'alignement.
+    const aim = d.cfg.aim === false ? 0 : d.hero ? d.leave : d.axial
+    if (aim > 0) {
+      AIM_RAY.subVectors(TIP_POS, camera.position).normalize()
+      AIM_PIVOT.copy(TIP_POS).addScaledVector(AIM_RAY, drillHalfLength(d))
+      d.pivot.position.lerp(AIM_PIVOT, aim)
+      // L'axe du modèle regarde l'œil, soit l'opposé du rayon.
+      AIM_QUAT.setFromUnitVectors(AIM_UP, AIM_RAY.negate())
+      d.pivot.quaternion.slerp(AIM_QUAT, aim)
+    }
+  }
+}
+
+window.addEventListener('resize', resize)
+
+// La pose de repos est posée directement : `resize()` appelle `placeDrill`
+// avant le premier tour de boucle, et celui-ci lit `poseRoll`/`posePitch`
+// pour situer la pointe. Sans ça le foret partait d'un angle nul.
+for (const d of drills) {
+  d.pivot.rotation.z = d.poseRoll = pose(d).roll
+  d.pivot.rotation.x = d.posePitch = pose(d).pitch
+}
+
+resize()
+
+// Une passe de synchro : chaque contrôleur pousse sa valeur par défaut dans la
+// scène, pour que `settings` soit vraiment l'unique source de vérité.
+gui.controllersRecursive().forEach((c) => c._onChange && c._callOnChange())
+
+/* ---------- Révélation ----------
+
+   Le passage de synchro ci-dessus vient de pousser tous les réglages dans la
+   scène. On remet donc à zéro ce qui doit apparaître, puis on branche chaque
+   remontée sur l'arrivée de son fichier. L'ordre n'est pas imposé : si le
+   foret arrive avant l'HDRI, il se rallume avant, c'est tout.               */
+
+const DRILL_ENTER_FROM = 70
+
+const targets = {
+  concrete: new THREE.Color(settings.concreteColor),
+  normalScale: settings.normalScale,
+  env: settings.envIntensity,
+  laser: settings.laserIntensity,
+  drillEnv: settings.drillEnv,
+  drillIridescence: settings.drillIridescence,
+}
+
+const dark = new THREE.Color(CONCRETE_DARK)
+const steelColor = new THREE.Color(steel.color)
+
+wallMaterial.color.copy(dark)
+wallMaterial.normalScale.set(0, 0)
+scene.environmentIntensity = 0
+laserUniforms.uIntensity.value = 0
+drills.forEach((d) => (d.pivot.visible = false)) // la synchro vient de les rallumer
+
+// Le soleil est la seule source au départ : sans lui le mur resterait noir
+// même une fois sa photo chargée. Il monte avec elle.
+onLoaded('base', () => {
+  tween(1.4, (k) => {
+    wallMaterial.color.copy(dark).lerp(targets.concrete, k)
+    lightGain = k
+  })
+})
+
+// « Gonflement » du relief : la normale n'existait pas, elle prend son épaisseur.
+onLoaded('normal', () => {
+  tween(1.6, (k) => wallMaterial.normalScale.set(targets.normalScale * k, targets.normalScale * k), {
+    ease: easeInOut,
+    delay: 0.2,
+  })
+})
+
+onLoaded('env', () => {
+  tween(1.5, (k) => (scene.environmentIntensity = targets.env * k))
+})
+
+// Les forets se rallument, puis les lasers s'amorcent derrière eux.
+//
+// Chaque foret s'allume à l'arrivée de son fichier : les deux du fond sont
+// nettement plus lourds que celui de devant et les attendre retarderait toute
+// la scène. Ils entrent donc un peu après, ce qui se lit comme un
+// échelonnement voulu plutôt que comme un retard.
+const DRILL_ENTER_DURATION = 1.6
+
+function igniteDrill(entry) {
+  entry.pivot.visible =
+    settings.drillVisible && entry.cfg.visible && entry.cfg.decor !== false
+
+  // Entrée par la droite. Les forets sont déjà en fond perdu à l'arrêt : 70 %
+  // de viewport suffisent à les sortir entièrement du cadre. La décélération
+  // fait qu'ils arrivent vite puis se posent, au lieu de glisser à vitesse
+  // égale.
+  entry.enter = DRILL_ENTER_FROM
+  placeDrill()
+  tween(DRILL_ENTER_DURATION, (k) => {
+    entry.enter = DRILL_ENTER_FROM * (1 - k)
+    placeDrill()
+  })
+
+  // Il se rallume un peu plus vite qu'il n'avance, pour entrer déjà éclairé
+  // plutôt que de s'allumer une fois immobile.
+  //
+  // Le tween ne touche plus aux matériaux : il ne fait qu'avancer `reveal`.
+  // C'est la boucle qui écrit l'aspect, une seule fois par image, à partir de
+  // `reveal × dim` — sans quoi les deux se recouvriraient, la dernière
+  // écriture de l'image gagnant au hasard de l'ordre.
+  tween(1.4, (k) => (entry.reveal = k))
+}
+
+onLoaded('model', () => {
+  tween(1.2, (k) => (laserUniforms.uIntensity.value = targets.laser * k), {
+    delay: 0.5,
+    ease: easeInOut,
+  })
+})
+
+// Typographie : une classe suffit, l'échelonnement est en CSS.
+onLoaded('fonts', () => document.body.classList.add('fonts-ready'))
+
+// Les images du DOM (lettrage, filet, dégradé du bouton) et les polices sont
+// suivies ici : le chargeur « écoute le chargement des images », pas seulement
+// celui des textures 3D.
+document.fonts.ready.then(() => markLoaded('fonts'))
+
+Promise.all(
+  [...document.images].map((img) =>
+    img.complete ? Promise.resolve() : new Promise((res) => {
+      img.addEventListener('load', res, { once: true })
+      img.addEventListener('error', res, { once: true }) // une image manquante
+    }),                                                   // ne doit pas bloquer
+  ),
+).then(() => markLoaded('images'))
+
+let loaderUI = null
+mountLoader(document.querySelector('#loader')).then((ui) => (loaderUI = ui))
+
+// La barre, elle, se retire toute seule au dernier octet reçu : voir reveal.js.
+whenAllLoaded(() => {
+  document.body.classList.add('is-ready')
+  document.querySelector('.hero').removeAttribute('aria-busy')
+})
+
+
+
+/* ---------- Fraisage piloté par le défilement ----------
+
+   Deux sources, parce que la page ne défile pas encore : les événements de
+   molette, qui arrivent même sans contenu à faire défiler, et le défilement
+   réel s'il y en a un. Les deux alimentent le même compteur de pixels, donc
+   le jour où la page s'allonge — avec Lenis ou non — rien ne change ici.
+
+   Le lissage est volontairement dissymétrique : attaque rapide pour que le
+   foret accélère sous le doigt, retombée lente pour qu'il redescende en
+   roue libre. C'est ce décalage qui donne la sensation d'inertie.          */
+
+// Vitesse de référence, en pixels par seconde, à laquelle le gain est atteint.
+const SCROLL_REF = 2600
+
+let scrollPixels = 0 // pixels accumulés depuis la dernière image
+let scrollSpeed = 0 // px/s, lissé
+let lastScrollY = window.scrollY
+
+/* ---------- Pilotage de la transition ----------
+
+   Deux régimes, et c'est volontaire. Au début d'un chapitre le défilement
+   pilote l'animation image par image : l'utilisateur sent qu'il la tient, il
+   en est l'auteur. Passé un seuil, le chapitre « bascule » — il se joue seul
+   jusqu'à sa station d'arrivée, et le défilement est ignoré le temps du vol.
+
+   Sans cette bascule on peut lâcher la molette au milieu d'une chorégraphie
+   et rester planté dans un entre-deux que personne n'a dessiné : un foret à
+   moitié couché, deux fiches à moitié visibles. Les états intermédiaires sont
+   des passages, pas des destinations.
+
+   Au moment de basculer, le compteur est recalé sur la station d'arrivée.
+   C'est ce qui fait que le chapitre suivant se scrube immédiatement, au lieu
+   de demander d'abord de rattraper le retard du compteur.                  */
+
+// Avancement de la transition, en pixels défilés vers le bas. Signé : remonter
+// le défait. `html` est en overflow:hidden, donc la molette et le doigt sont
+// les seules sources réelles ; le défilement natif est quand même pris en
+// compte, pour le jour où la page s'allongera.
+let transitionPixels = 0
+let transition = 0 // le même, lissé, de 0 au nombre de chapitres
+
+// La station où la scène se repose, et le vol automatique qui l'y mène.
+let station = 0
+let committing = false
+
+/** Ce que coûte un chapitre, en pixels : la pause, puis la course. */
+function chapterCost() {
+  return settings.transitionHold + settings.transitionRange
+}
+
+/**
+ * Le compteur qui demanderait cet avancement — l'inverse d'askedChapters.
+ *
+ * Il sert au recalage de la bascule : exprimer ce qui dépasse du geste en
+ * chapitres, et non en pixels, est le seul moyen de le reporter sur la
+ * nouvelle station. Les deux échelles ne sont pas les mêmes — une pause
+ * sépare chaque chapitre —, et mélanger l'une et l'autre faisait osciller la
+ * scène entre deux stations.
+ */
+function pixelsFor(chapters) {
+  const c = Math.min(Math.max(chapters, 0), CHAPTERS)
+  const n = Math.min(Math.floor(c), CHAPTERS)
+  const frac = c - n
+  return n * chapterCost() + (frac > 0 ? settings.transitionHold + frac * settings.transitionRange : 0)
+}
+
+/**
+ * Ce que le compteur demande, en chapitres.
+ *
+ * Chaque chapitre s'ouvre sur une pause : les premiers pixels défilés après
+ * une station ne font rien avancer. C'est ce qui donne à chaque section le
+ * temps d'être lue, au lieu d'être survolée en passant.
+ */
+function askedChapters() {
+  const cost = chapterCost()
+  const n = Math.min(Math.floor(transitionPixels / cost), CHAPTERS)
+  const within = transitionPixels - n * cost
+  const course = Math.max(within - settings.transitionHold, 0) / Math.max(settings.transitionRange, 1)
+  return Math.min(n + course, CHAPTERS)
+}
+
+function pushScroll(delta) {
+  // Le régime du foret suit le geste dans tous les cas : même pendant le vol,
+  // fraiser plus fort répond au doigt.
+  scrollPixels += Math.abs(delta)
+
+  // Le compteur, lui, est sourd pendant le vol. Sinon le défilement continue
+  // d'y entrer et mange la pause du chapitre suivant : on enchaîne les
+  // sections sans jamais s'arrêter dessus. Ce que le geste voulait de plus
+  // est déjà reporté au moment de la bascule, un geste ample traverse donc
+  // bien plusieurs chapitres — mais chacun joué en entier.
+  if (committing) return
+
+  const course = chapterCost() * CHAPTERS
+  transitionPixels = Math.min(Math.max(transitionPixels + delta, 0), course)
+}
+
+window.addEventListener('wheel', (e) => pushScroll(e.deltaY), { passive: true })
+
+// Sur mobile il n'y a ni molette ni défilement de document — la page tient
+// dans l'écran — donc rien n'alimenterait la transition. Le glissement du
+// doigt la nourrit à son tour, et le preventDefault coupe au passage le
+// rebond élastique du navigateur, qui décollait le texte du haut de l'écran.
+let lastTouchY = null
+
+window.addEventListener('touchstart', (e) => {
+  lastTouchY = e.touches[0]?.clientY ?? null
+}, { passive: true })
+
+window.addEventListener('touchmove', (e) => {
+  const y = e.touches[0]?.clientY
+  if (lastTouchY === null || y === undefined) return
+  // Doigt qui remonte = défilement vers le bas, comme une molette positive.
+  pushScroll(lastTouchY - y)
+  lastTouchY = y
+  e.preventDefault()
+}, { passive: false })
+
+window.addEventListener('touchend', () => (lastTouchY = null), { passive: true })
+
+window.addEventListener(
+  'scroll',
+  () => {
+    pushScroll(window.scrollY - lastScrollY)
+    lastScrollY = window.scrollY
+  },
+  { passive: true },
+)
+
+/** Facteur multiplicateur de la vitesse de rotation, 1 au repos. */
+function spinBoost(dt) {
+  const instant = scrollPixels / Math.max(dt, 1e-3)
+  scrollPixels = 0
+
+  // Constantes de temps : 60 ms pour monter, 420 ms pour redescendre.
+  const tau = instant > scrollSpeed ? 0.06 : 0.42
+  scrollSpeed += (instant - scrollSpeed) * (1 - Math.exp(-dt / tau))
+
+  const drive = Math.min(scrollSpeed / SCROLL_REF, 1)
+  return 1 + drive * settings.spinScrollBoost
+}
+
+/* ---------- Compteur de FPS ---------- */
+
+const fpsEl = document.createElement('div')
+fpsEl.id = 'fps'
+fpsEl.textContent = '-- fps'
+document.body.appendChild(fpsEl)
+
+let framesSinceSample = 0
+let lastSampleAt = 0
+
+/* ---------- Boucle ---------- */
+
+const clock = new THREE.Clock()
+let t = 0
+clock.getElapsedTime()
+
+// Plafond à 60 images/s. requestAnimationFrame suit le moniteur (120/144 Hz sur
+// beaucoup d'écrans) : sans ce filtre, la scène tournerait deux fois plus vite
+// en consommation GPU pour un rendu visuellement identique.
+const FRAME_BUDGET = 1 / 60
+// Tolérance : sur un écran 60 Hz, requestAnimationFrame livre des intervalles
+// qui oscillent autour de 16,7 ms. Comparés strictement au budget, ceux qui
+// passent dessous sautent une image et le débit s'effondre vers 48 fps. La
+// marge laisse passer la gigue sans jamais laisser filer un écran 120 Hz, dont
+// les intervalles sont deux fois plus courts.
+const FRAME_TOLERANCE = FRAME_BUDGET * 0.25
+let accumulated = 0
+
+function tick(now) {
+  if (!running) return
+  requestAnimationFrame(tick)
+
+  // getDelta() ne met pas elapsedTime à jour : on cumule le temps nous-mêmes.
+  const dt = Math.min(clock.getDelta(), 0.1)
+
+  // Le temps écoulé est toujours encaissé ; on ne rend que quand le budget
+  // d'une image est atteint, et le dt transmis à l'animation est celui du
+  // temps réellement écoulé depuis le dernier rendu — pas de ralenti.
+  accumulated += dt
+  if (accumulated < FRAME_BUDGET - FRAME_TOLERANCE) return
+  const frameDt = accumulated
+  accumulated = 0
+
+  t += frameDt
+
+  // Moyenne glissante sur une seconde : un affichage par image serait illisible.
+  framesSinceSample++
+  if (now - lastSampleAt >= 500) {
+    const fps = (framesSinceSample * 1000) / (now - lastSampleAt)
+    fpsEl.textContent = `${Math.round(fps)} fps`
+    framesSinceSample = 0
+    lastSampleAt = now
+  }
+
+  // Sans souris, la lumière dérive toute seule en Lissajous très lent.
+  if (!hasPointer) {
+    target.set(Math.sin(t * 0.11) * 0.7, Math.cos(t * 0.08) * 0.5)
+  }
+
+  // Le « paresseux » : interpolation très molle vers la cible.
+  current.lerp(target, settings.laziness)
+
+  // Respiration résiduelle, pour que la lumière ne soit jamais figée.
+  const driftX = Math.sin(t * 0.21) * 0.06
+  const driftY = Math.cos(t * 0.17) * 0.05
+
+  sun.position.set(
+    (current.x + driftX) * viewWidth * 0.5,
+    (current.y + driftY) * viewHeight * 0.5,
+    settings.sunDistance + Math.sin(t * 0.13) * 0.3,
+  )
+  // lightGain est la montée du chargement : la boucle réécrivant l'intensité
+  // à chaque image, une interpolation posée directement dessus serait effacée.
+  sun.intensity = (settings.sunIntensity + Math.sin(t * 0.3) * settings.sunIntensity * 0.08) * lightGain
+  ambient.intensity = settings.ambientIntensity * lightGain
+
+  fill.position.set(-current.x * viewWidth * 0.3, -current.y * viewHeight * 0.3, 5)
+
+  // Le foret tourne lentement et se penche vers le curseur.
+  // Curseur à droite : faisceaux au repos. Curseur à gauche : ils s'étirent
+  // vers la gauche. Suivi propre, un peu plus vif que celui de la lumière,
+  // pour que le geste reste lisible sans casser la lenteur de la scène.
+  const sweepTarget = ((1 - current.x) / 2) * settings.laserSweep
+  laserSweep += (sweepTarget - laserSweep) * 0.08
+
+  // La diagonale de la maquette est la pose de repos ; le curseur ne fait que
+  // l'écarter un peu. Sans ce terme de base, le lerp ramenait le foret droit.
+  // Un seul calcul d'accélération par image — spinBoost consomme le compteur
+  // de pixels défilés, l'appeler trois fois le viderait dès le premier foret.
+  const boost = spinBoost(frameDt)
+  const rollTilt = -current.x * settings.tilt
+  const pitchTilt = current.y * settings.tilt
+
+  // Avancement de la transition, lissé : la molette arrive par à-coups, et la
+  // sortie des forets doit rester un mouvement continu.
+  // Pendant le vol, la station tient la cible. À l'atterrissage, ce qui
+  // restait du geste — reporté au moment de la bascule — est relu et relance
+  // aussitôt le chapitre suivant s'il dépasse encore le seuil.
+  if (committing && Math.abs(transition - station) < 0.004) {
+    committing = false
+    if (Math.abs(askedChapters() - station) < settings.transitionCommit) {
+      transitionPixels = pixelsFor(station)
+    }
+  }
+
+  // Scrub tant qu'on reste près de la station, bascule au-delà. Recaler le
+  // compteur sur la nouvelle station fait que le chapitre suivant commence à
+  // se scruber tout de suite, et qu'ensuite `askedChapters()` vaut la station pendant
+  // tout le vol.
+  if (!committing) {
+    const asked = askedChapters()
+    const away = asked - station
+    const next = away >= settings.transitionCommit ? station + 1
+      : away <= -settings.transitionCommit ? station - 1
+      : station
+
+    if (next !== station && next >= 0 && next <= CHAPTERS) {
+      // Ce qui dépasse du geste est reporté sur la nouvelle station : un
+      // geste ample traverse ainsi plusieurs chapitres d'affilée, chacun joué
+      // en entier. Ce qui reste en deçà du seuil est oublié.
+      const dir = next - station
+      const beyond = asked - (station + dir * settings.transitionCommit)
+      const over = dir > 0 ? Math.max(beyond, 0) : Math.min(beyond, 0)
+
+      station = next
+      committing = true
+      transitionPixels = pixelsFor(station + over)
+    }
+  }
+
+  // Le lissage donne la souplesse, le plafond garantit que la chorégraphie se
+  // joue vraiment. Sans lui, un geste d'un seul tenant — typiquement une
+  // remontée au trackpad — vide le compteur d'un coup et les trois temps
+  // s'enchaînent en trois dixièmes de seconde : on ne lit plus un mouvement,
+  // on voit un saut.
+  const eased = ((committing ? station : askedChapters()) - transition) * settings.transitionEase
+  const cap = settings.transitionSpeed * frameDt
+  transition += Math.max(-cap, Math.min(cap, eased))
+
+  // Chaque chapitre lit sa propre unité de la course : le premier de 0 à 1,
+  // le deuxième de 1 à 2, et ainsi de suite. `chapters[0]` n'existe pas —
+  // les chapitres sont numérotés comme les sections qu'ils amènent.
+  const chapters = [0]
+  for (let k = 1; k <= CHAPTERS; k++) chapters[k] = choreoEase(clamp01(transition - (k - 1)))
+  const exit = chapters[1]
+
+  // Avancement de la bascule. Seul le foret qui reste la joue ; les autres
+  // ont déjà quitté le champ quand elle commence.
+  const topSpan = Math.max(settings.topTo - settings.topFrom, 1e-3)
+  // Sur la course **brute**, pas sur `exit`. Les trois temps portent déjà
+  // chacun leur adoucissement dans `phase()` ; les asseoir sur une valeur
+  // elle-même adoucie revenait à composer deux courbes en S. Le produit des
+  // deux pentes creusait les extrémités et raidissait le milieu d'autant —
+  // le foret traînait, partait d'un coup, puis traînait à nouveau. Une seule
+  // courbe, une seule fois : c'est ce qui se lit comme un geste tenu.
+  //
+  // `exit` reste adouci pour ce qu'il pilote par ailleurs — les faisceaux,
+  // les fiches, le dégagement des forets de fond.
+  const topRaw = clamp01((clamp01(transition) - settings.topFrom) / topSpan)
+
+  // Trois temps, et pas un seul mouvement : le foret se couche d'abord à
+  // l'horizontale, glisse tranquillement jusqu'à sa place, puis se redresse
+  // vers nous pour montrer ses taillants. Les bornes se chevauchent de deux
+  // centièmes pour que les temps s'enchaînent sans marquer l'arrêt.
+  const flat = phase(topRaw, 0, 0.3)
+  const glide = phase(topRaw, 0.28, 0.7)
+  const rise = phase(topRaw, 0.68, 1)
+
+  // Les faisceaux passent d'une pose à la suivante au rythme des chapitres —
+  // le premier au temps du glissement du foret, les autres au leur.
+  const lp = { ...settings.laserPoses[0] }
+  for (let k = 1; k <= CHAPTERS; k++) {
+    const to = settings.laserPoses[k]
+    if (!to) break
+    const t = k === 1 ? glide : chapters[k]
+    lp.x = lerp(lp.x, to.x, t)
+    lp.y = lerp(lp.y, to.y, t)
+    lp.flip = lerp(lp.flip, to.flip, t)
+  }
+  layoutLasers(laserSweep, lp)
+
+  // L'ourlet jaune des taillants s'éteint à mesure que le foret se présente
+  // de face : la maquette des sections produit montre un acier nu.
+  cavityUniforms.uEdge.value = settings.edge * (1 - rise)
+
+  document.body.classList.toggle('is-transitioned', exit > 0.04)
+
+  // Quelle fiche est à l'écran. Une seule à la fois : elle paraît quand son
+  // foret est arrivé, et disparaît dès que le chapitre suivant s'amorce —
+  // bien avant que la suivante ne se montre. Un relais, pas un fondu croisé.
+  let shown = 0
+  for (let k = 1; k <= CHAPTERS; k++) {
+    const arrived = k === 1 ? rise > 0.96 : chapters[k] > 0.62
+    const leaving = k < CHAPTERS && chapters[k + 1] > 0.05
+    if (arrived && !leaving) shown = k
+  }
+  for (let k = 1; k <= CHAPTERS; k++) {
+    document.body.classList.toggle(`is-spec-${k}`, shown === k)
+    // De quel côté la fiche attend quand elle n'est pas à l'écran. Celle
+    // qu'on a dépassée est sortie par la gauche ; celle qui vient attend à
+    // droite. C'est ce qui fait lire un slider plutôt qu'un fondu : en
+    // redescendant, chacune repart du côté par lequel elle était partie.
+    document.body.classList.toggle(`is-past-${k}`, shown > k)
+  }
+
+  for (const d of drills) {
+    // Le foret arrive pendant son chapitre et s'en va pendant le suivant.
+    const arrive = chapters[d.cfg.chapter] ?? 0
+    const depart = chapters[d.cfg.chapter + 1] ?? 0
+
+    // Celui du premier chapitre est à part : il est déjà là au repos, et c'est
+    // lui qui joue les trois temps de la bascule.
+    d.flat = d.hero ? flat : 0
+    d.glide = d.hero ? glide : 0
+    d.top = d.hero ? rise : 0
+
+    // Les autres arrivent par la droite, déjà dans l'axe — ils prennent leur
+    // pose hors champ, avant même d'entrer. Et chaque relais se joue à vide :
+    // le sortant a quitté le cadre avant que l'entrant n'y paraisse, sinon
+    // les deux se croisent au milieu et se recouvrent.
+    d.axial = d.hero ? 0 : phase(arrive, 0, 0.25)
+    // L'entrée des forets du rail est une courbe en S : ils partent et
+    // s'arrêtent avec la même mollesse, ce qui convient à une translation
+    // latérale qu'on lit de bout en bout. `settle` lui substitue une
+    // décélération pure — le foret part aussitôt, et ne fait plus que
+    // ralentir jusqu'à se poser. C'est la différence entre arriver et se
+    // poser, et elle ne s'entend que sur un gros plan qui descend.
+    d.pass = d.hero
+      ? 0
+      : d.cfg.settle
+        ? easeOut(clamp01((arrive - 0.28) / 0.72))
+        : phase(arrive, 0.35, 1)
+    d.leave = phase(depart, 0, 0.5)
+    applyDrillScale(d)
+
+    d.spin += settings.spinSpeed * d.cfg.spin * boost * frameDt
+    d.spinner.rotation.y = d.cfg.yaw + d.spin
+
+    // Le foret du héros joue la bascule ; les autres s'éteignent sur place,
+    // dans la pose exacte où le visuel d'accueil les avait posés.
+    //
+    // Ils se redressaient d'abord, pitch et roll ramenés à zéro. Ce
+    // redressement n'avait de sens que pour dégager le cadre avant de monter
+    // hors champ : debout, l'outil sortait droit au lieu de glisser en
+    // biais. La montée supprimée, il ne restait qu'un pivotement gratuit —
+    // et comme ces forets sont en fond perdu en bas à droite, leur corps
+    // balayait le bas du cadre en tournant. C'était ça qu'on voyait se
+    // balader. Un foret qui disparaît n'a pas à se mettre au garde-à-vous.
+    //
+    // Ils montaient hors champ, et traversaient pour cela tout le viewport :
+    // relevé à l'écran, leur centre passait de 137 % à −59 % de hauteur. Rien
+    // d'horizontal là-dedans, et c'est ce qu'on voyait se balader en bas du
+    // cadre. Ils ne servent le visuel d'accueil que jusqu'à la première
+    // section ; ils n'ont donc aucune raison de voyager, seulement de
+    // disparaître.
+    //
+    // L'extinction reprend l'idiome du chargement, à l'envers : la couleur de
+    // base retombe au noir et l'environnement se coupe. Sur une pièce chromée
+    // c'est la seule sortie propre — la transparence y fait un très mauvais
+    // effet, et coûterait en prime un tri par image.
+
+    // Deux rôles, deux raisons d'être allumé. Le foret s'éteint comme
+    // décor en quittant l'accueil, et se rallume comme contenu quand sa
+    // propre section arrive : c'est le plus fort des deux qui parle. Sans ce
+    // `max`, l'extinction du décor ne se levait jamais et les sections 2 et 3
+    // restaient noires — mesuré, `glow` tombait à 0 pour ne plus remonter.
+    // L'extinction du décor est précoce et courte : le bas du cadre doit se
+    // dégager dès les premiers pixels défilés, pas à la fin du chapitre.
+    // Étalée sur toute la course, elle laissait les deux forets étalés en
+    // fond perdu pendant toute la bascule du héros — relevé à l'écran, une
+    // présence en bas du viewport de T = 0 à T = 1. Ils ne bougeaient plus,
+    // mais ils étaient encore là, et c'est ce qui se lisait.
+    const decor = 1 - phase(exit, settings.decorFadeFrom, settings.decorFadeTo)
+
+    // Il ne se rallume qu'une fois **dans sa pose de présentation**, pas dès
+    // que son chapitre s'amorce. `axial` mène la rotation de la pose
+    // décorative à la pose de face et se termine à 0,25 ; `pass` ne commence
+    // à le faire entrer qu'à 0,35. Entre les deux il est à `entreeX`, soit
+    // 145 % — hors cadre à droite. S'allumer là ne se voit pas, et c'est tout
+    // l'intérêt : allumé plus tôt, il paraissait encore couché en diagonale
+    // et son corps traversait le bas du cadre avant de pivoter. Relevé à
+    // l'écran, ça lui faisait deux dixièmes de course à traîner en bas.
+    const lit = phase(arrive, 0.25, 0.33)
+
+    // Un foret qui n'est pas du décor n'a pas d'extinction à lever : il
+    // n'était pas allumé. Sans cette distinction il paraîtrait à l'accueil,
+    // en fond perdu, alors que sa place n'est que dans sa section.
+    d.dim = d.hero ? 1 : d.cfg.decor === false ? lit : Math.max(decor, lit)
+
+    // Une fois sorti du cadre par la gauche, il n'a plus rien à y faire.
+    d.gone = d.leave > 0.995
+
+    // L'aspect, une seule fois par image. `reveal` monte au chargement, `dim`
+    // dit si le foret a cours. Leur produit est ce qu'on voit.
+    const glow = d.reveal * d.dim
+    if (glow !== d.glow || d.gone !== d.wasGone) {
+      d.glow = glow
+      d.wasGone = d.gone
+      for (const m of d.materials) {
+        m.color.copy(dark).lerp(steelColor, glow)
+        m.envMapIntensity = targets.drillEnv * glow
+        m.iridescence = targets.drillIridescence * glow
+      }
+      // Éteint ou sorti, il quitte la liste de rendu : le nombre d'appels
+      // suit ce qui est réellement à l'écran.
+      d.pivot.visible =
+        settings.drillVisible && d.cfg.visible && glow > 0.001 && !d.gone
+    }
+
+    // Le suivi du curseur s'éteint au redressement — une pièce qu'on regarde
+    // de face ne doit plus osciller — mais **pas** pendant la mise à plat.
+    //
+    // C'est là que se jouait la collision : la pose sert de station de départ
+    // à la bascule, et un suivi qui s'éteint pendant ce temps-là déplace la
+    // station sous le foret. En le gardant entier jusqu'au redressement, la
+    // station ne bouge plus ; et quand il s'éteint enfin, la station n'a plus
+    // aucun poids dans le calcul — le glissement l'a déjà consommée.
+    const p = pose(d)
+    const live = 1 - d.top
+
+    // Couché d'abord — roll à 90°, l'axe du foret pile à l'horizontale, tête
+    // à gauche —, redressé ensuite. Les deux mélanges s'enchaînent sur la
+    // même valeur, donc le second reprend exactement où le premier laisse.
+    let roll = p.roll + rollTilt * live
+    let pitch = p.pitch + pitchTilt * live
+
+    // Gardés avant tout mélange : placeDrill s'en sert pour situer la pointe
+    // telle que la pose la laisse, donc le point d'où la bascule démarre.
+    d.poseRoll = roll
+    d.posePitch = pitch
+
+    // Par le plus court chemin : d'une station à l'autre le foret prend le
+    // quart de tour qui les sépare, pas les trois quarts d'en face.
+    const st = stations()
+    const vue = vueOf(d)
+    roll = lerpAngle(roll, st.couche.roll, d.flat)
+    pitch = lerpAngle(pitch, st.couche.pitch, d.flat)
+    roll = lerpAngle(roll, vue.roll, Math.max(d.top, d.axial))
+    pitch = lerpAngle(pitch, vue.pitch, Math.max(d.top, d.axial))
+    // Posé, pas poursuivi. L'angle était rattrapé image par image, vers la
+    // consigne du moment : un intégrateur, donc une mémoire. Il ne dépendait
+    // plus de l'avancement de la course mais du chemin pris pour y arriver,
+    // et l'aller comme le retour y laissaient une empreinte différente —
+    // relevé à la même position de course, jusqu'à cent degrés d'écart entre
+    // les deux sens. La position se déduisant de l'angle, elle héritait de
+    // l'écart : c'est ce qui faisait zoomer le foret au retour à l'idle.
+    //
+    // Tout le reste de la chorégraphie est déjà échantillonné sur
+    // `transition` — l'échelle, les trois temps, les stations. L'angle le
+    // devient à son tour : à une position de course donnée il ne vaut plus
+    // qu'une chose, quel que soit le sens de parcours. Le retour est
+    // l'exact inverse de l'aller, par construction et non par réglage.
+    //
+    // Rien ne se durcit au passage : la douceur venait du suivi du curseur,
+    // qui est lissé en amont (`current.lerp`), et les trois temps portent
+    // déjà leur propre courbe via `phase()`.
+    //
+    // Les trois composantes d'un coup, lacet compris. La visée de `placeDrill`
+    // écrit le quaternion, et three.js en redéduit l'angle d'Euler — lacet
+    // inclus, alors que la pose n'en a jamais. N'écrire que `x` et `z` le
+    // laissait donc survivre d'une image à l'autre et s'accumuler : relevé
+    // après un aller-retour, le foret du héros avait pris 90° de lacet et
+    // revenait à l'accueil couché dans le mauvais sens.
+    d.pivot.rotation.set(pitch, 0, roll)
+  }
+
+  // Le rapprochement du centre suit le curseur lissé : recalculé à chaque
+  // image, comme l'inclinaison.
+  placeDrill()
+
+  updateTweens(frameDt)
+  if (loaderUI) loaderUI.update(frameDt)
+
+  renderer.render(scene, camera)
+}
+
+/* ---------- Mise en veille ----------
+
+   Une page qui s'anime en continu empêche le GPU de redescendre en veille, et
+   c'est là que part la chaleur bien plus que dans le rendu lui-même, mesuré à
+   1,4 ms par image. requestAnimationFrame se met déjà en pause quand l'onglet
+   est caché, mais pas quand la fenêtre passe simplement en arrière-plan — le
+   cas le plus courant, quand on travaille dans une autre fenêtre à côté.     */
+
+let running = false
+
+function start() {
+  if (running) return
+  running = true
+  clock.getDelta() // on jette le temps écoulé pendant la pause
+  accumulated = 0
+  requestAnimationFrame(tick)
+}
+
+function stop() {
+  running = false
+  fpsEl.textContent = 'en pause' // sinon le compteur gèle sur sa dernière valeur
+}
+
+window.addEventListener('focus', start)
+window.addEventListener('blur', stop)
+document.addEventListener('visibilitychange', () => (document.hidden ? stop() : start()))
+
+start()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
