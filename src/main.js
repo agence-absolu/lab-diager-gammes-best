@@ -1568,7 +1568,7 @@ const settings = {
       spin: 1.76, parallax: 0.62,
       stacked: { x: 76.5, y: 143.5, scale: 0.5, pitch: 0.12, roll: 0.2 },
       vue: { x: 69, y: 48.25, z: -7.36, scale: 1.73, pitch: -1.586, roll: 2.919 },
-      vueStacked: { x: 75, y: 65, z: -2.5, scale: 1, pitch: -1.586, roll: 2.919 },
+      vueStacked: { x: 75, y: 65, z: -2.5, scale: 1.25, pitch: -1.586, roll: 2.919 },
     },
     fond2: {
       visible: true, chapter: 3,
@@ -1580,7 +1580,7 @@ const settings = {
       // gauche, et son axe vise la caméra depuis ce côté-là — d'où le roll
       // de signe opposé à celui de la section précédente.
       vue: { x: 33, y: 48.25, z: -7.36, scale: 1.73, pitch: -1.586, roll: -2.909 },
-      vueStacked: { x: 30, y: 65, z: -2.5, scale: 1, pitch: -1.586, roll: -2.909 },
+      vueStacked: { x: 30, y: 65, z: -2.5, scale: 1.25, pitch: -1.586, roll: -2.909 },
     },
     // La plaquette carbure. Seconde instance du 4 taillants — même fichier,
     // autre rôle : il revient en gros plan, de biais, pour qu'on lise la
@@ -2586,7 +2586,7 @@ const REF_STAGE = { x: 756, y: 81, w: 699 }
 
 // Le même point de bascule que la media query du CSS : au-delà, le cadre
 // s'empile et les forets passent sur leur pose `stacked`.
-const stackedQuery = window.matchMedia('(max-width: 900px)')
+const stackedQuery = window.matchMedia('(max-width: 900px), (max-aspect-ratio: 13/10)')
 let isStacked = stackedQuery.matches
 stackedQuery.addEventListener('change', (e) => {
   isStacked = e.matches
@@ -2603,10 +2603,64 @@ function stations() {
   return isStacked ? settings.stations.empile : settings.stations.large
 }
 
+/* ---------- La place du foret de face, dans la bande empilée ----------
+
+   Les `vueStacked` sont écrites en pourcentage du repère de référence, comme
+   tout le reste. Ça tient tant que le repère et la bande gardent le même
+   rapport — ce qui n'est jamais le cas empilé : la bande est large et basse
+   sur un écran carré, étroite et haute sur un téléphone, et un y de 65 %
+   tombait tantôt au milieu, tantôt sous le bord de l'écran. Sur une tablette
+   en portrait, le foret de face sortait du cadre par le bas.
+
+   On ne garde donc des valeurs d'origine que leur *écart* entre elles — la
+   plaquette carbure est plus haute que les autres, et elle doit le rester —,
+   et on cale l'ensemble sur le milieu de la bande, mesuré à chaque
+   redimensionnement. */
+const STACK_VUE_REF = 65
+let stackedVueDY = 0
+
+/* Et le même problème en abscisse, en pire. Le repère reste accroché au bord
+   gauche de la bande, mais sa largeur de référence (1512) est plus du double
+   de celle de la bande (699 unités) : la fenêtre ne montre donc jamais que
+   la tranche 50 %–96 % du repère, quelle que soit la taille de l'écran. Les
+   x des `vueStacked` allaient de 30 à 78 — autrement dit, le foret du
+   troisième chapitre tombait toujours hors champ à gauche, et la plaquette
+   carbure sur le bord même.
+
+   Empilé, il n'y a plus de colonne de texte à côté de laquelle se ranger :
+   la fiche est au-dessus, et la bande n'a qu'un centre. C'est donc là qu'on
+   pose les forets de face, et l'éclaté garde son recadrage en écart à cette
+   place. */
+let stackedVueX = 73
+
+/**
+ * Une ordonnée de chapitre, recalée sur la bande empilée.
+ *
+ * Toutes les stations de la chorégraphie — la place de face, la station
+ * couchée, les deux recadrages de l'éclaté — sont écrites autour de 65 % du
+ * repère. C'est le même décalage pour toutes : elles gardent donc leurs
+ * écarts, et c'est le groupe qui vient au milieu de la bande.
+ */
+const stackY = (y) => (isStacked ? y + stackedVueDY : y)
+
+// Un objet par foret, réécrit sur place : vueOf est appelée plusieurs fois
+// par image, et en rendre un neuf ne nourrirait que le ramasse-miettes.
+const VUE_STACKED = new Map()
+
 /** La place du foret une fois de face, selon la mise en page. */
 function vueOf(d) {
-  return isStacked ? d.cfg.vueStacked : d.cfg.vue
+  if (!isStacked) return d.cfg.vue
+  let v = VUE_STACKED.get(d.cfg)
+  if (!v) VUE_STACKED.set(d.cfg, (v = {}))
+  Object.assign(v, d.cfg.vueStacked)
+  v.x = stackedVueX
+  v.y = d.cfg.vueStacked.y + stackedVueDY
+  return v
 }
+
+/** Une abscisse de recadrage, en écart à la place de face du foret. */
+const stackX = (d, x) =>
+  isStacked ? stackedVueX + (x - d.cfg.vueStacked.x) : x
 
 /**
  * D'où le foret entre, pointe en % du repère.
@@ -2625,9 +2679,65 @@ function entreeOf(d) {
 // scale = 1 et origine (0, 0) à la taille de référence.
 let stage = { scale: 1, left: 0, top: 0 }
 
+/* ---------- Le cadrage de la bande empilée ----------
+
+   En mise en page large, le repère se cale sur la colonne de droite et c'est
+   tout : sa largeur donne l'homothétie, sa position l'origine, et la pose de
+   la maquette fait le reste.
+
+   Empilé, ça ne suffit plus. La bande du bas ne ressemble à rien de connu —
+   elle est large et basse sur un écran carré, étroite et haute sur un
+   téléphone —, et une homothétie réglée sur la seule largeur y posait les
+   têtes au petit bonheur : trop haut, hors de la bande, ou si grosses
+   qu'elles en sortaient par le côté.
+
+   On cadre donc sur ce qu'on veut voir — en hauteur seulement. En abscisse,
+   rien ne change : le repère reste accroché au bord gauche de la bande, et
+   c'est ce qui permet aux stations des chapitres de garder leurs x.
+
+   STACK_ANCHOR_REF_Y est l'ordonnée du centre du bouquet de têtes dans le
+   repère de référence — relevée sur la pose empilée, qui est fixe —, et
+   c'est elle qu'on pose dans la bande, à STACK_ANCHOR_Y de son haut.
+
+   Un quart, et non la moitié : les fûts descendent sous les têtes et sortent
+   par le bas, rien ne monte au-dessus. Un bouquet centré laissait donc un
+   grand vide entre le bouton et la première tête, et toute la masse des
+   forets dans le tiers bas. À 25 %, la plus haute des trois têtes tombe un
+   dixième de bande sous son bord — elle est ce qu'on voit en premier, et les
+   fûts remplissent tout ce qui suit. */
+const STACK_ANCHOR_REF_Y = 164
+const STACK_ANCHOR_Y = 0.25
+
+/* Seconde borne de l'homothétie, et c'est la tête vue de face qui la dicte :
+   c'est la plus grosse chose que la bande ait à tenir, et le sujet de toutes
+   les sections. Elle mesure 416 unités de haut, et on ne la laisse pas
+   prendre plus de 60 % de la bande.
+
+   Sans cette borne, une bande large et basse — celle d'un écran carré — se
+   réglait sur sa seule largeur : la tête y faisait une fois et demie la
+   hauteur disponible, et on ne voyait plus qu'un morceau d'acier flou. */
+const STACK_BAND_H = 416 / 0.6
+
 function readStage() {
   const rect = document.querySelector('.hero__stage')?.getBoundingClientRect()
   if (!rect?.width) return // colonne absente : on garde le repère précédent
+
+  if (isStacked) {
+    const scale = Math.min(rect.width / REF_STAGE.w, rect.height / STACK_BAND_H)
+    stage = {
+      scale,
+      left: rect.left - REF_STAGE.x * scale,
+      top: rect.top + rect.height * STACK_ANCHOR_Y - STACK_ANCHOR_REF_Y * scale,
+    }
+    // Le milieu de la bande, relu dans le repère : c'est là que les forets
+    // de face viennent se poser (voir vueOf).
+    const milieu = rect.top + rect.height / 2
+    stackedVueDY =
+      ((milieu - stage.top) / (REF_VIEW.h * scale)) * 100 - STACK_VUE_REF
+    stackedVueX =
+      ((rect.left + rect.width / 2 - stage.left) / (REF_VIEW.w * scale)) * 100
+    return
+  }
 
   const scale = rect.width / REF_STAGE.w
   stage = {
@@ -2884,7 +2994,7 @@ function placeDrill() {
 
     if (d.hero) {
       tipX = lerp(lerp(lerp(rest.x, st.couche.x, d.glide), vue.x, d.top), st.sortieX, d.leave)
-      tipY = lerp(lerp(rest.y, st.couche.y, d.glide), vue.y, d.top)
+      tipY = lerp(lerp(rest.y, stackY(st.couche.y), d.glide), vue.y, d.top)
       pivotZ = lerp(lerp(c.z, st.couche.z, d.glide), vue.z, d.top)
       blend = d.flat
     } else {
@@ -2903,13 +3013,21 @@ function placeDrill() {
       // reste seule et vient au centre du cadre. `plein` est la place de la
       // pointe à ce moment-là.
       const ecl = d.cfg.eclate
-      const cad = ecl?.cadre ?? vue
-      const fin = ecl?.plein ?? cad
+      // `vue` sort déjà de vueOf recalée ; les deux recadrages de l'éclaté,
+      // eux, sont écrits dans le repère et demandent le même décalage.
+      const cadY = ecl?.cadre ? stackY(ecl.cadre.y) : vue.y
+      const finY = ecl?.plein ? stackY(ecl.plein.y) : cadY
+      const cadX = ecl?.cadre ? stackX(d, ecl.cadre.x) : vue.x
+      const finX = ecl?.plein ? stackX(d, ecl.plein.x) : cadX
       tipX = lerp(
-        lerp(lerp(lerp(ent.x, vue.x, d.pass), cad.x, d.split), fin.x, d.final),
+        lerp(lerp(lerp(ent.x, vue.x, d.pass), cadX, d.split), finX, d.final),
         st.sortieX, d.leave,
       )
-      tipY = lerp(lerp(lerp(ent.y, vue.y, d.pass), cad.y, d.split), fin.y, d.final)
+      tipY = lerp(
+        lerp(lerp(ent.y, vue.y, d.pass), cadY, d.split),
+        finY,
+        d.final,
+      )
       pivotZ = lerp(vue.z, ecl?.plein ? ecl.plein.z : vue.z, d.final)
       blend = d.axial
     }
@@ -3822,6 +3940,7 @@ window.addEventListener('blur', () => setAwake(false))
 document.addEventListener('visibilitychange', () => setAwake(!document.hidden))
 
 start()
+
 
 
 

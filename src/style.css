@@ -227,16 +227,36 @@ html, body {
   height: calc(638 * var(--u));
 }
 
-/* Sous 900px le cadre n'a plus la largeur de deux colonnes : on l'empile,
-   texte en haut, forets en bas. `--u` cesse alors de suivre la fenêtre
-   entière pour se caler sur la seule colonne de texte (699u, soit la moitié
-   du cadre), sans quoi le texte deviendrait illisible.
+/* ---------- La mise en page empilée ----------
 
-   `.hero__stage` n'est pas masquée : c'est elle qui dit à la scène 3D où
+   Le cadre de la maquette est large : 1398 × 638, soit un rapport de 2,19.
+   Dès que la fenêtre ne peut plus le contenir sans le réduire à une vignette
+   — parce qu'elle est étroite, ou simplement parce qu'elle est carrée ou
+   verticale —, on l'empile : texte en haut, forets en bas.
+
+   Le seuil est donc double, et c'est le second qui compte le plus ici : un
+   iPad en portrait fait 1024 de large, il passait donc le test de largeur,
+   et la composition large s'y recroquevillait au milieu de deux bandes vides
+   de 400 px. `--u` suivant le plus contraignant des deux côtés, une fenêtre
+   haute se règle sur sa largeur et laisse tout le reste au noir.
+
+   13/10 plutôt que 1/1 : à 1,3 le cadre large tient encore (1398/638 est
+   plus bas que la hauteur disponible), en dessous il ne tient plus.
+
+   `.hero__stage` n'est jamais masquée : c'est elle qui dit à la scène 3D où
    poser les forets (voir readStage dans main.js). La masquer les laisserait
    derrière le texte. */
-@media (max-width: 900px) {
-  :root { --u: calc((100vw - 48px) / 699); }
+@media (max-width: 900px), (max-aspect-ratio: 13/10) {
+  /* Deux contraintes, et la plus serrée gagne.
+
+     La largeur, comme avant : le texte se cale sur la colonne de 699u.
+
+     La hauteur, nouvelle : la colonne de texte mesure 513u de haut, cadre
+     et marges compris, et on lui réserve 40 % de l'écran — d'où 513 / 0,4 =
+     1282. Sans cette borne, une fenêtre étroite et haute donnait un texte
+     réglé sur sa seule largeur, qui mangeait plus de la moitié de la hauteur
+     et chassait les forets hors du cadre par le bas. */
+  :root { --u: min((100vw - 48px) / 699, 100vh / 1282); }
 
   .hero { align-items: stretch; padding: calc(24 * var(--u)) 24px; }
 
@@ -245,19 +265,20 @@ html, body {
     width: 100%;
   }
 
+  /* 40 / 60, et en parts fixes plutôt qu'en « ce qui reste » : c'est le
+     partage qui commande, pas la hauteur du texte. `--u` étant borné pour
+     que le texte tienne dans ses 40 %, il s'y centre sans jamais déborder. */
   .hero__copy {
-    flex: 0 0 auto;
+    flex: 0 0 40%;
+    justify-content: center;
     width: 100%;
-    padding: calc(24 * var(--u)) 0 calc(24 * var(--u)) 0;
+    padding: calc(12 * var(--u)) 0;
   }
 
-  /* La bande du bas prend ce qui reste, avec un plancher pour que les forets
-     gardent de quoi se lire même sur une fenêtre très basse. */
   .hero__stage {
-    flex: 1 1 auto;
+    flex: 0 0 60%;
     width: 100%;
     height: auto;
-    min-height: 38vh;
   }
 }
 
@@ -474,7 +495,7 @@ body.is-past-4 .spec--fourth {
   margin-bottom: calc(57.6 * var(--u));
 }
 
-@media (max-width: 900px) {
+@media (max-width: 900px), (max-aspect-ratio: 13/10) {
   /* Pas de colonne de droite sur un écran haut : la fiche prend la place du
      texte du héros, en haut, et le foret reste dans la bande du bas. */
   .spec {
@@ -714,7 +735,7 @@ body.is-details .details {
   font: 300 calc(17 * var(--u)) / 1.45 Poppins, system-ui, sans-serif;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 900px), (max-aspect-ratio: 13/10) {
   /* Les annotations demandent la largeur du cadre et une pièce vue de loin :
      ni l'une ni l'autre sur un écran haut. */
   .details {
