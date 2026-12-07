@@ -144,6 +144,50 @@
       </p>
     </section>
 
+    <!--
+      La piste de défilement. La scène entière est épinglée — canvas, héros,
+      fiches, annotations sont tous en `position: fixed` —, donc rien d'elle
+      ne fait de hauteur. Ce bloc vide en fait : il donne au document de quoi
+      défiler pendant que la chorégraphie se joue sur place.
+
+      Sa hauteur est écrite par la scène (layoutScroll) : elle vaut la course
+      des cinq chapitres, plus l'écran que le reel met à monter.
+    -->
+    <div class="runway" aria-hidden="true"></div>
+
+    <!--
+      La dernière section : elle quitte la scène 3D pour un aplat jaune et
+      une vidéo. Rien là-dedans ne demande un rendu — c'est donc un bloc de
+      page, dans le flux juste après la piste, qui monte par-dessus la scène
+      épinglée au seul fait du défilement.
+
+      `muted` n'est pas un parti pris de montage mais la condition de la
+      lecture automatique : un navigateur ne lance pas une vidéo sonore que
+      l'utilisateur n'a pas demandée. `preload` la tient prête, pour qu'elle
+      parte au premier pixel posé et non deux secondes après.
+    -->
+    <section class="reel" aria-hidden="true">
+      <div class="reel__bloc">
+        <video
+          class="reel__video"
+          src="/video/reel_diager.mp4"
+          muted
+          loop
+          playsinline
+          preload="auto"
+        ></video>
+
+        <!-- La signature, calée sur le bord gauche de la vidéo. Le souligné
+             de « tendre » est le tracé de la maquette, posé en fond du mot :
+             il suit donc sa largeur au lieu d'être une mesure en dur, et un
+             changement de corps ou de police n'a pas à être reporté. -->
+        <p class="reel__signature">
+          Le béton n’a jamais<br />
+          été aussi <span class="reel__souligne">tendre</span> !
+        </p>
+      </div>
+    </section>
+
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

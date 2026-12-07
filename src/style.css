@@ -2,14 +2,19 @@
 
 html, body {
   margin: 0;
-  height: 100%;
   background: #050505;
-  overflow: hidden;
-  /* Le héros est épinglé : la page ne défile pas, c'est le défilement qui
-     joue la transition. `overscroll-behavior` coupe le rebond élastique des
-     navigateurs mobiles, qui décollait le texte du haut de l'écran alors
-     même qu'il n'y a rien à faire défiler. */
-  overscroll-behavior: none;
+}
+
+/* La page défile pour de bon : c'est `scrollY` qui porte la chorégraphie, et
+   non un compteur nourri d'événements de molette. La scène, elle, est
+   épinglée — tout y est en `position: fixed` —, donc c'est la piste
+   ci-dessous qui fait la hauteur du document. */
+
+.runway {
+  /* Écrite par la scène : la course des chapitres, plus un écran. La valeur
+     de départ ne sert qu'à la première image, avant layoutScroll(). */
+  height: 100vh;
+  pointer-events: none;
 }
 
 #scene {
@@ -715,4 +720,90 @@ body.is-details .details {
   .details {
     display: none;
   }
+}
+
+/* ---------- La dernière section : le reel ----------
+
+   Elle quitte la scène 3D pour un aplat et une vidéo. Au-dessus de tout —
+   canvas, fiches, annotations —, c'est elle qui fait le ménage en arrivant :
+   il n'y a rien à démonter derrière, elle le recouvre.
+
+   Sa montée n'est écrite nulle part : elle est dans le flux, après la piste,
+   et le défilement du document la fait passer par-dessus la scène épinglée.
+   Le navigateur compose, il n'y a rien à synchroniser. */
+
+.reel {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(
+      112.94% 58.24% at 48.19% 47.71%,
+      #fec322 0%,
+      #fec322 71.37%,
+      #eca128 100%
+    ),
+    #f6c800;
+  /* Dans le flux, et c'est tout : il est haut d'un écran, posé juste après
+     la piste, et il monte par-dessus la scène épinglée au seul fait du
+     défilement. Rien à animer — ni transform, ni transition. */
+  position: relative;
+  z-index: 4;
+
+  /* ---- Le biseau ----
+
+     Le bord haut n'est pas droit : il monte vers la droite, d'environ dix
+     degrés. La section est donc plus haute d'autant, remontée d'autant par
+     une marge négative, et découpée en biais.
+
+     Les trois valeurs tiennent ensemble, et il faut les lire ensemble : la
+     hauteur ajoutée est ce que la découpe va retirer, la marge négative
+     remonte le bloc pour que le document garde exactement la même hauteur,
+     et le padding rend au contenu le centre de l'écran — sans lui, la vidéo
+     se centrerait sur un bloc dont le haut est hors champ et remonterait de
+     la moitié du biseau.
+
+     `--bevel` est écrit par la scène (layoutScroll) : la même valeur sert à
+     savoir de combien le reel recouvre l'écran, et deux sources pour un même
+     nombre finissent toujours par diverger. */
+  --bevel: 0px;
+  height: calc(100vh + var(--bevel));
+  margin-top: calc(var(--bevel) * -1);
+  padding-top: var(--bevel);
+  clip-path: polygon(0 var(--bevel), 100% 0, 100% 100%, 0 100%);
+}
+
+.reel__video {
+  width: calc(900 * var(--u));
+  max-width: 86vw;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  display: block;
+  border-radius: calc(12 * var(--u));
+}
+
+/* La vidéo et sa signature forment un bloc : c'est lui que le reel centre,
+   et c'est son bord gauche qui aligne le texte sur l'image. */
+.reel__bloc {
+  display: flex;
+  flex-direction: column;
+  gap: calc(26 * var(--u));
+}
+
+.reel__signature {
+  margin: 0;
+  color: #000;
+  font: 700 calc(34 * var(--u)) / 1.18 Poppins, system-ui, sans-serif;
+}
+
+/* Le souligné de la maquette, en fond du mot : sa largeur est celle du mot,
+   et il se cale sur sa ligne de base. Posé en `background` et non en élément,
+   il ne prend pas de place dans le flux et ne décale donc pas la ligne
+   suivante. */
+.reel__souligne {
+  padding-bottom: calc(8 * var(--u));
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='119' height='14' viewBox='0 0 119 14' fill='none'%3E%3Cpath d='M0 14V6.2215C27.5699 2.26749 83.783 -1.94567 119 0.971016C89.7531 0.76359 27.4805 9.57058 0 14Z' fill='black'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: left bottom;
+  background-size: 100% calc(11 * var(--u));
 }

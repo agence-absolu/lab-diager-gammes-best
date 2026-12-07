@@ -2,6 +2,8 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js'
 import GUI from 'lil-gui'
+import Lenis from 'lenis'
+import 'lenis/dist/lenis.css'
 import {
   easeInOut,
   easeOut,
@@ -16,6 +18,41 @@ import {
 import './style.css'
 
 const canvas = document.querySelector('#scene')
+
+// La piste de défilement : le bloc vide qui donne sa hauteur au document.
+// Relevée ici, et non dans la section du défilement plus bas : `resize()` la
+// mesure dès le montage, bien avant qu'on en arrive là.
+const runway = document.querySelector('.runway')
+const reel = document.querySelector('.reel')
+
+// La diagonale du reel : de combien son bord droit est plus haut que son bord
+// gauche, en part de largeur d'écran. Relevé sur la maquette — 17 %, soit un
+// peu moins de dix degrés. Écrit dans le CSS par layoutScroll, et relu ici
+// pour savoir de combien la section recouvre l'écran.
+const REEL_BEVEL = 0.17
+
+/** Le biseau du reel, en pixels. */
+function reelBevel() {
+  return REEL_BEVEL * window.innerWidth
+}
+
+/* ---------- Lenis ----------
+
+   L'inertie du défilement. Elle n'est pas qu'un confort ici : la molette
+   arrive par crans de cent et quelques pixels, et une chorégraphie scrubée
+   dessus avance par à-coups. Lenis lisse la position elle-même, en amont,
+   donc tout ce qui lit `scrollY` en profite — la scène comme la montée du
+   reel, sans un réglage de plus.
+
+   Et c'est lui qui joue les vols : `scrollTo` avec `lock`, le temps du vol,
+   reprend exactement ce que faisait l'ancienne bascule — le défilement est
+   ignoré pendant que le chapitre se termine.                              */
+
+const lenis = new Lenis({
+  duration: 1.15,
+  smoothWheel: true,
+})
+
 
 // Sur un écran à forte densité, le canvas est déjà rendu à 2x puis réduit :
 // c'est du suréchantillonnage, qui lisse les bords aussi bien que le MSAA. Le
@@ -396,19 +433,103 @@ const GRAIN_GLSL = /* glsl */ `
  *                         l'outil, la densité est la même sur les trois :
  *                         c'est le même acier.
  */
-function applyCavity(material, grain = false, unit = 1) {
+/* ---------- La forge, côté matière ---------- */
+
+const FORGE_BASE = new THREE.Color()
+
+/**
+ * Le noircissement de la plaquette légendée.
+ *
+ * Écrit après l'aspect commun, et non à sa place : `glow` dit si le foret a
+ * cours — au chargement comme à l'extinction —, la forge dit dans quel état
+ * il est. Les deux se multiplient, la forge partant de la couleur que `glow`
+ * vient de poser. C'est pour ça que le bloc d'aspect remet `forgeAt` à -1 :
+ * il vient d'écraser ce qu'on avait écrit, il faut le réécrire.
+ */
+function applyForge(d, f) {
+  if (!d.headMaterials || d.forgeAt === f) return
+  d.forgeAt = f
+
+  const g = settings.forge
+  FORGE_BASE.set(g.base)
+
+  for (const m of d.headMaterials) {
+    m.color.copy(dark).lerp(steelColor, d.glow).lerp(FORGE_BASE, f)
+    m.roughness = lerp(settings.drillRoughness, g.rough, f)
+    m.metalness = lerp(settings.drillMetalness, g.metal, f)
+    m.envMapIntensity = lerp(targets.drillEnv * d.glow, g.env, f)
+    m.iridescence = lerp(targets.drillIridescence * d.glow, 0, f)
+  }
+}
+
+/* ---------- La forge ----------
+
+   Le dernier état de la plaquette : une fois légendée, elle noircit comme un
+   carbure qu'on a poussé, et ses taillants s'allument d'un fil orange qui
+   part du centre et gagne les pointes.
+
+   Deux moitiés, et elles ne vivent pas au même endroit. Le noircissement est
+   une affaire de matière — couleur de base, rugosité, métallicité,
+   environnement — donc il s'écrit sur le matériau, depuis la boucle. Le fil
+   incandescent est une affaire de géométrie vue de près : il suit la cassure
+   de normale en espace écran, et ne peut donc s'écrire que dans le shader.
+
+   Le front de chauffe est une sphère qui grandit autour du centre de la
+   pièce. C'est ce que montre l'enregistrement : le Y central s'allume
+   d'abord, les quatre branches ensuite.                                    */
+
+const forgeUniforms = {
+  // Rien que des réceptacles : la passe de synchro du GUI les écrit toutes
+  // au montage depuis `settings.forge`, qui est la source de vérité.
+  //
+  // Elles y vivaient en dur, et c'était un trou dans l'export : un uniforme
+  // n'est pas dans `settings`, donc le JSON ne l'emportait pas. Tout ce qui
+  // se règle ici — couleur du fil, seuil, grain du carbure — se perdait au
+  // rechargement et n'apparaissait pas dans le relevé.
+  uForgeEdge: { value: new THREE.Color() },
+  uForgeGlow: { value: 0 },
+  uForgeWidth: { value: 0 },
+  uForgeSeuil: { value: 0 },
+  uForgeHalo: { value: 0 },
+  uForgeWarm: { value: 0 },
+  uForgeGrainScale: { value: 0 },
+  uForgeGrainBump: { value: 0 },
+  uForgeGrainRough: { value: 0 },
+}
+
+
+/**
+ * @param {object|null} forge  l'avancement de la forge, en uniforme propre au
+ *                             matériau — null pour une pièce qui ne chauffe pas
+ * @param {THREE.Sphere|null} sphere  l'emprise locale du maillage, d'où part
+ *                                    le front de chauffe
+ */
+function applyCavity(material, grain = false, unit = 1, forge = null, sphere = null) {
   // Deux matériaux aux mêmes réglages partagent le programme compilé : la
   // clé du cache est faite des paramètres, et `onBeforeCompile` n'y entre
   // pas. La plaquette, dont le matériau est en tout point celui du fût,
   // héritait donc du shader du fût — grain compris. Relevé à l'écran : la
   // tête était piquée comme le reste, alors que son `onBeforeCompile` ne
   // posait aucun grain. La clé le dit maintenant.
-  material.customProgramCacheKey = () => (grain ? 'drill-grain' : 'drill-plain')
+  material.customProgramCacheKey = () =>
+    forge ? 'drill-forge' : grain ? 'drill-grain' : 'drill-plain'
 
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, cavityUniforms, grainUniforms)
     // Propre au maillage, lui : il ne va pas dans le lot commun.
     shader.uniforms.uGrainUnit = { value: unit }
+
+    if (forge) {
+      Object.assign(shader.uniforms, forgeUniforms)
+      // Deux avancements, et c'est tout le propos du décalage : la pièce
+      // noircit d'abord, ses taillants s'allument ensuite.
+      shader.uniforms.uForge = forge.noir
+      shader.uniforms.uForgeFeu = forge.feu
+      // L'emprise du maillage, dans son propre repère : le front de chauffe
+      // s'y mesure, donc il suit la pièce quelle que soit son échelle.
+      shader.uniforms.uForgeCenter = { value: sphere?.center ?? new THREE.Vector3() }
+      shader.uniforms.uForgeReach = { value: sphere?.radius || 1 }
+    }
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -430,6 +551,14 @@ function applyCavity(material, grain = false, unit = 1) {
           'uniform float uGrain;\nuniform float uGrainBump;\nuniform float uGrainScale;\n' +
           'uniform float uGrainTint;\nuniform float uGrainUnit;\n' +
           'varying float vCavity;\nvarying float vRidge;\nvarying vec3 vLocal;\n' +
+          (forge
+            ? 'uniform float uForge;\nuniform float uForgeFeu;\n' +
+              'uniform vec3 uForgeCenter;\nuniform float uForgeReach;\n' +
+              'uniform float uForgeGrainScale;\nuniform float uForgeGrainBump;\n' +
+              'uniform float uForgeGrainRough;\n' +
+              'uniform vec3 uForgeEdge;\nuniform float uForgeGlow;\nuniform float uForgeWidth;\n' +
+              'uniform float uForgeHalo;\nuniform float uForgeWarm;\nuniform float uForgeSeuil;\n'
+            : '') +
           (grain ? GRAIN_GLSL : ''),
       )
       .replace(
@@ -448,10 +577,10 @@ function applyCavity(material, grain = false, unit = 1) {
         // même pas. L'empreinte sortait trois à quatre fois trop grande, et
         // l'extinction emportait un grain qui tenait encore largement le
         // pixel — à la bonne densité, il ne restait plus rien à l'écran.
-        vec3 gp = vLocal * uGrainUnit * uGrainScale;
+        vec3 gp = vLocal * uGrainUnit * ${forge ? 'uForgeGrainScale' : 'uGrainScale'};
         float gpx = max(length(dFdx(gp)), length(dFdy(gp)));
         float grain = grainFbm(gp, gpx);
-        diffuseColor.rgb *= 1.0 + grain * uGrainTint;` : ''}`,
+        diffuseColor.rgb *= 1.0 + grain * uGrainTint${forge ? ' * uForge' : ''};` : ''}`,
       )
       // Un fond de gorge est moins poli qu'une arête : le reflet s'y étale,
       // ce qui creuse le contraste au lieu de simplement tout noircir.
@@ -460,7 +589,7 @@ function applyCavity(material, grain = false, unit = 1) {
         `#include <roughnessmap_fragment>
         roughnessFactor = clamp(roughnessFactor + cav * uCavityRough, 0.0, 1.0);
         ${grain ? `
-        roughnessFactor = clamp(roughnessFactor + grain * uGrain, 0.0, 1.0);` : ''}`,
+        roughnessFactor = clamp(roughnessFactor + grain * ${forge ? 'uForgeGrainRough * uForge' : 'uGrain'}, 0.0, 1.0);` : ''}`,
       )
       // Le piqué : la pente du grain, lue en espace écran, inclinée dans la
       // normale. Posé après `normal_fragment_begin`, qui est l'endroit où
@@ -470,7 +599,7 @@ function applyCavity(material, grain = false, unit = 1) {
         `#include <normal_fragment_begin>
         ${grain ? `
         float bump = grainFbm(gp, gpx);
-        normal = normalize(normal + vec3(dFdx(bump), dFdy(bump), 0.0) * uGrainBump);` : ''}`,
+        normal = normalize(normal + vec3(dFdx(bump), dFdy(bump), 0.0) * ${forge ? 'uForgeGrainBump * uForge' : 'uGrainBump'});` : ''}`,
       )
       // Liseré des taillants.
       //
@@ -491,6 +620,44 @@ function applyCavity(material, grain = false, unit = 1) {
         float convex = mix(0.25, 1.0, clamp(vRidge * 2.0, 0.0, 1.0));
         float fres = pow(1.0 - clamp(dot(edgeN, normalize(vViewPosition)), 0.0, 1.0), uEdgePower);
         outgoingLight += uEdgeColor * (breakN * convex * mix(0.35, 1.0, fres) * uEdge);
+        ${forge ? `
+        // ---- La forge ----
+        //
+        // Le front de chauffe : une sphère qui grandit autour du centre de la
+        // pièce, et qu'on dépasse d'un quart pour que les pointes finissent
+        // par s'allumer elles aussi. Les deux bornes du smoothstep sont dans
+        // l'ordre croissant — l'inverse est indéfini en GLSL, et c'est le
+        // genre de chose qui marche sur une carte et pas sur l'autre.
+        float fdist = length(vLocal - uForgeCenter) / max(uForgeReach, 1e-4);
+        float fmax = uForgeFeu * 1.3;
+        // La bande de transition est étroite — un quart du rayon —, et c'est
+        // ce qui donne au remplissage un bord qu'on peut suivre des yeux.
+        // Large, le fil s'allumait partout à la fois en montant simplement en
+        // intensité : on voyait un fondu, pas une coulée.
+        float front = 1.0 - smoothstep(fmax - 0.26, fmax, fdist);
+
+        // Le fil, et ce qu'il diffuse.
+        //
+        // Un seuil, et non une simple puissance. La cassure de normale est
+        // forte sur une arête vive, mais elle l'est aussi — en moins — sur
+        // toute la courbure d'une goulotte : une puissance les éclaire
+        // toutes les deux et le fil devient une large bande peinte sur le
+        // flanc. Le seuil ne garde que les cassures franches, c'est-à-dire
+        // les taillants, et le halo reste là pour que le trait ne soit pas
+        // découpé au ciseau.
+        float forgeN = clamp(length(fwidth(edgeN)) * uForgeWidth, 0.0, 1.0);
+        float fil = smoothstep(uForgeSeuil, 1.0, forgeN);
+        // Le halo se prend **sous** le seuil, et non sur la cassure brute :
+        // il ne déborde donc que de part et d'autre du fil, au lieu de
+        // s'étaler sur toute la courbure des goulottes. C'est ce terme-là qui
+        // peignait les flancs en orange et faisait virer le carbure au marron.
+        float halo = smoothstep(uForgeSeuil * 0.55, uForgeSeuil, forgeN);
+        float braise = fil + fil * fil * 0.6 + halo * uForgeHalo;
+
+        // Et la chauffe d'ensemble, par-dessus : la pièce rayonne derrière
+        // son fil, davantage de biais que de face.
+        outgoingLight += uForgeEdge * front * uForgeFeu *
+          (braise * convex * uForgeGlow + uForgeWarm * mix(0.25, 1.0, fres));` : ''}
         #include <opaque_fragment>`,
       )
   }
@@ -541,6 +708,11 @@ const steel = {
 // seulement que les annotations se posent dessus. Deux gestes qui tenaient
 // dans le même chapitre — on ouvrait la pièce et on la légendait du même
 // mouvement —, et aucun des deux n'avait la place de se lire.
+//
+// La dernière section n'en est pas un. L'aplat jaune et sa vidéo ne sont pas
+// une chorégraphie mais un bloc de page : il est dans le flux, après la
+// piste de défilement, et c'est le défilement lui-même qui le fait monter
+// par-dessus la scène épinglée. Rien à animer, donc rien à chapitrer.
 const CHAPTERS = 5
 
 // Combien d'entre eux portent une fiche produit. Les deux nombres étaient
@@ -621,7 +793,14 @@ function createDrill(key) {
     poseRoll: 0, posePitch: 0,
     // L'éclaté : avancement, et l'angle propre de la tête — qui s'intègre
     // image par image comme `spin`, la tête tournant plus vite que le fût.
-    split: 0, headSpin: 0, details: 0, final: 0,
+    split: 0, headSpin: 0, details: 0, final: 0, noir: 0, feu: 0,
+    // L'horloge du bercement de la tête posée, en tours.
+    idle: 0,
+    // La forge : les matériaux de la seule plaquette, l'avancement tel que le
+    // shader le lit, et la dernière valeur écrite sur la matière — pour ne
+    // pas réécrire cinq propriétés à chaque image pour rien.
+    headMaterials: null, forgeAt: -1,
+    forge: { noir: { value: 0 }, feu: { value: 0 } },
   }
   drills.push(entry)
 
@@ -691,7 +870,22 @@ function createDrill(key) {
     // de forge, et les deux n'ont pas le même grain.
     const parts = splitParts(entry, model)
     for (const m of parts.fut) applyCavity(m.material, true, m.unit)
-    for (const m of parts.tete) applyCavity(m.material, false, m.unit)
+
+    // La forge ne va que sur la pièce qu'on légende : elle coûte un second
+    // programme, et les trois forets du décor n'en ont aucun usage.
+    entry.headMaterials = parts.tete.map((m) => m.material)
+    for (const m of parts.tete) {
+      // La géométrie est partagée entre les deux instances du même fichier :
+      // la sphère englobante est calculée une fois pour les deux.
+      if (!m.mesh.geometry.boundingSphere) m.mesh.geometry.computeBoundingSphere()
+      // Le grain n'est compilé que sur la pièce qui forge : ailleurs la
+      // plaquette est un carbure rectifié, et elle doit le rester.
+      applyCavity(
+        m.material, !!cfg.eclate, m.unit,
+        cfg.eclate ? entry.forge : null,
+        m.mesh.geometry.boundingSphere,
+      )
+    }
 
     // L'éclaté : la tête se détache du fût. Monté seulement pour le foret
     // qui en a l'usage — c'est un remaniement de la hiérarchie, et il n'y a
@@ -870,6 +1064,11 @@ const LOOK_QUAT = new THREE.Quaternion()
 const LOOK_PARENT = new THREE.Quaternion()
 const LOOK_HEAD = new THREE.Vector3()
 
+// Le bercement de la tête posée : voir la fin d'applySplit.
+const TAU = Math.PI * 2
+const IDLE_EULER = new THREE.Euler()
+const IDLE_QUAT = new THREE.Quaternion()
+
 /**
  * L'éclaté à l'instant t. `entry.split` va de 0 — l'outil d'un seul tenant —
  * à 1, la tête seule en gros plan, le fût parti derrière elle.
@@ -893,11 +1092,18 @@ function applySplit(d) {
   // disposition d'étiquettes ne pouvait éviter les croisements. Un plan
   // d'annotation se compose, il ne se tire pas au sort. Par le plus court
   // chemin, donc sans retour en arrière visible.
-  d.headPivot.rotation.y = lerpAngle(
-    d.spinner.rotation.y + d.headSpin,
-    e.arret,
-    d.final,
-  )
+  //
+  // Et une fois posée, elle respire : un très lent aller-retour autour de cet
+  // angle d'arrêt. Une pièce parfaitement immobile se lit comme une image —
+  // le relief ne se donne que quand la lumière glisse dessus.
+  //
+  // Borné, et c'est une contrainte et non une précaution : chacun des cinq
+  // points est projeté depuis la géométrie, image par image. Trop d'amplitude
+  // et ils passent derrière la pièce l'un après l'autre, filets au travers.
+  // Quelques degrés suffisent à faire courir les reflets sur les taillants.
+  d.headPivot.rotation.y =
+    lerpAngle(d.spinner.rotation.y + d.headSpin, e.arret, d.final) +
+    Math.sin(d.idle * TAU) * e.berceau * d.details
 
   // Le fût recule le long de l'axe — la visée venue avec l'éclaté ayant
   // couché cet axe sur le rayon visuel, c'est droit vers le fond. L'écart
@@ -946,6 +1152,21 @@ function applySplit(d) {
   // Fermé, la tête ne vise rien : elle est dans l'axe de son fût. Elle ne
   // prend la visée qu'en s'ouvrant.
   d.headAim.quaternion.identity().slerp(LOOK_QUAT, t)
+
+  // Le second terme du bercement : une inclinaison, en quadrature avec le
+  // roulis ci-dessus. Les deux ensemble décrivent une ellipse très lente
+  // plutôt qu'un va-et-vient sur une seule ligne — c'est ce qui distingue
+  // une pièce qu'on tient d'un mécanisme qui oscille. Toujours borné : les
+  // deux amplitudes sont de quelques degrés.
+  //
+  // Posé après la visée, et en la multipliant : la visée dit où la tête
+  // regarde, le bercement l'en écarte un peu. L'ordre inverse aurait fait
+  // osciller le point visé, donc bercé le curseur plutôt que la pièce.
+  if (d.details > 0.001) {
+    const k = d.details * e.balance
+    IDLE_EULER.set(Math.cos(d.idle * TAU) * k, 0, Math.sin(d.idle * TAU + 1.7) * k)
+    d.headAim.quaternion.multiply(IDLE_QUAT.setFromEuler(IDLE_EULER))
+  }
 }
 
 /* ---------- Lasers ----------
@@ -1222,21 +1443,96 @@ const settings = {
   // clé, donc même valeur —, et les deux curseurs bougeaient ensemble : le
   // grain du fût ramené à zéro emportait celui du mur avec lui.
   //
-  // La rugosité est à zéro, et c'est un choix : sur un métal elle étale le
-  // reflet, et un fût piqué mais encore brillant se lit mieux qu'un fût
-  // dépoli — qui tourne vite à la pièce poussiéreuse. Tout le grain vient
-  // donc du relief et de l'inégalité de réflectance ci-dessous.
-  drillGrain: 0,
-  drillGrainBump: 1.15,
+  // L'équilibre des trois termes a changé — relevé à l'écran, puis reporté
+  // ici depuis l'export.
+  //
+  // La rugosité était à zéro : sur un métal elle étale le reflet, et un fût
+  // piqué mais encore brillant se lisait mieux qu'un fût dépoli. Tout
+  // reposait alors sur le relief. C'est l'inverse maintenant — la rugosité
+  // porte le grain, le relief n'en fait plus que la moitié. Un fût de forge
+  // n'est pas une pièce bosselée, c'est une pièce dont le poli est inégal :
+  // c'est bien à la rugosité de le dire, et au relief de l'appuyer.
+  drillGrain: 0.83,
+  drillGrainBump: 0.53,
   // Finesse, en cellules de bruit par longueur d'outil — et non plus par
-  // unité de maillage, qui n'est pas la même d'un fichier à l'autre. Relevé
-  // à l'écran : plus bas, le bruit ne fait plus un grain mais des plaques, et
-  // l'acier a l'air sali plutôt que brut.
-  drillGrainScale: 1740,
-  // L'inégalité de réflectance, qui porte ici l'essentiel de la matière
-  // puisque la rugosité ne bouge plus : un acier de forge n'a pas la même
-  // pureté d'un point à l'autre.
+  // unité de maillage, qui n'est pas la même d'un fichier à l'autre. Plus
+  // bas, le bruit ne fait plus un grain mais des plaques, et l'acier a l'air
+  // sali plutôt que brut. Resserré d'autant que le grain mord davantage.
+  drillGrainScale: 2850,
+  // L'inégalité de réflectance : un acier de forge n'a pas la même pureté
+  // d'un point à l'autre.
   drillGrainTint: 0.43,
+
+  // ---- La forge de la plaquette légendée ----
+  //
+  // La matière d'un carbure qu'on a poussé : noircie, dépolie, et moins
+  // métallique — un dépôt de suie ne réfléchit plus comme un carbure
+  // rectifié. Le fil incandescent, lui, est dans forgeUniforms : il vit dans
+  // le shader, pas dans le matériau.
+  forge: {
+    // Noir franc, et non un gris sombre : la plaquette doit se découper sur
+    // le béton, pas s'y fondre.
+    base: '#050506',
+    // Diélectrique, et poli. Un noir métallique n'a pas de reflet blanc — sur
+    // un métal la couleur de base *est* la réflectance, donc un métal noir ne
+    // renvoie rien du tout. Ramenée à zéro, la métallicité rend au carbure
+    // son éclat spéculaire, qui reste blanc quelle que soit la couleur de
+    // base. C'est ce qui donne la brillance de la référence.
+    metal: 0,
+    rough: 0.34,
+    env: 0.85,
+    // Part du temps de la forge que prend le noircissement. Au-delà, les
+    // taillants s'allument. Un peu moins de la moitié : le noir doit être
+    // posé quand le premier fil paraît, sinon les deux se confondent.
+    decalage: 0.45,
+    // Constante de temps du noircissement, en secondes.
+    noircissement: 0.3,
+    // Constante de temps du remplissage des arêtes, en secondes : le temps
+    // que met la coulée à rejoindre la consigne du défilement. Voir la
+    // boucle — c'est un amortissement, pas une animation autonome.
+    remplissage: 0.9,
+
+    // ---- Le fil incandescent ----
+    //
+    // Il vit dans le shader, mais ses réglages vivent ici : un uniforme
+    // n'est pas dans `settings`, donc il ne partirait pas à l'export.
+    filColor: '#ffc21a',
+    // Au-delà de 1 le fil sature, et c'est voulu : une arête chauffée est
+    // plus lumineuse que tout ce qui l'entoure.
+    filGlow: 2.2,
+    // Largeur, en multiples de la cassure de normale par pixel. Plus large
+    // que le liseré des taillants : ce n'est plus un reflet sur une arête,
+    // c'est de la matière qui rayonne.
+    filWidth: 7,
+    // Au-delà de quelle cassure c'est un taillant, et en deçà une simple
+    // courbure. Sans ce seuil, le fil devient une large bande peinte sur le
+    // flanc des goulottes, et le carbure vire au marron.
+    filSeuil: 0.55,
+    filHalo: 0.3,
+    // La chauffe d'ensemble, à zéro : même faible, elle teinte toute la
+    // pièce et le noir profond devient un marron tiède. Le réglage reste là
+    // pour qui voudrait la braise d'ensemble de la référence.
+    chauffe: 0,
+
+    // ---- Le grain du carbure noirci ----
+    //
+    // Même bruit que celui des fûts, mais des valeurs **absolues** et non un
+    // facteur sur les leurs. Elles s'en déduisaient, et c'était un piège :
+    // retoucher la finesse du fût dans le GUI déplaçait silencieusement
+    // celle de la plaquette, qui n'a aucune raison de suivre.
+    //
+    // Plus large que le fût (1566 contre 2850 cellules par longueur d'outil),
+    // et ce n'est pas une erreur : la plaquette est vue bien plus près, donc
+    // à densité égale ses cellules tombent sous le pixel et l'atténuation par
+    // octave les emporte. Pour la même taille apparente, le grain doit être
+    // plus large sur la pièce.
+    grainScale: 1566,
+    grainBump: 1.15,
+    // L'essentiel du grain passe par la rugosité, et non par la teinte : sur
+    // une base presque noire, moduler la couleur diffuse ne se voit pas.
+    // C'est le reflet qu'il faut casser.
+    grainRough: 0.45,
+  },
 
   // Les trois forets, chacun indépendant de l'autre. x et y sont des écarts
   // au groupe, en % du viewport ; scale un facteur sur l'échelle du groupe ;
@@ -1378,16 +1674,36 @@ const settings = {
         tours: 0.06,
         // Ce qu'il reste du régime de l'outil une fois la tête ouverte.
         frein: 0.25,
+        // ---- Le bercement de la pièce posée ----
+        //
+        // Une fois légendée, la tête ne s'immobilise pas tout à fait : elle
+        // décrit très lentement une ellipse autour de sa pose d'arrêt. Le
+        // relief d'une pièce chromée ne se donne que quand la lumière glisse
+        // dessus — à l'arrêt complet, on regarde une image.
+        //
+        // Les deux amplitudes sont en radians, et elles sont petites par
+        // nécessité : les cinq points d'annotation sont projetés depuis la
+        // géométrie à chaque image, et une pièce qui tourne trop les fait
+        // passer derrière elle l'un après l'autre.
+        berceau: 0.075, // roulis, autour de l'axe de l'outil — 4,3°
+        balance: 0.035, // inclinaison, en quadrature — 2°
+        berceauDuree: 11, // secondes par aller-retour complet
+
       },
     },
   },
+
 
   // Transition au scroll. Le fond et les lasers ne bougent pas : seuls les
   // forets de fond se redressent (pitch et roll ramenés à zéro) puis montent
   // hors du cadre, le long de leur propre axe une fois debout.
   // Pixels de défilement par chapitre. La course en compte deux : le héros
   // vers la section 2, puis la section 2 vers la section 3.
-  transitionRange: 900,
+  // Doublé et quelques au passage au défilement réel. À 900 px, un seul
+  // geste de trackpad traversait un chapitre entier : la chorégraphie était
+  // juste, mais on ne la voyait pas — elle défilait. Le nombre ne décrit pas
+  // une durée mais une distance de geste, et c'est de cela qu'il s'agit.
+  transitionRange: 2000,
   // Pixels de pause au début de chaque chapitre : après une station, le
   // défilement ne fait d'abord rien avancer. Avec la part scrubée avant
   // bascule (`transitionCommit`), c'est ce qui fixe la course morte entre
@@ -1395,21 +1711,43 @@ const settings = {
   // de lecture au lieu d'être survolée en passant, et le foret monte quand
   // même en régime sous le doigt — spinBoost consomme le défilement dès le
   // premier pixel. Cette pause s'ajoute à la course, elle ne la raccourcit pas.
-  transitionHold: 320,
-  // Part du chapitre que l'utilisateur scrube avant que l'animation ne prenne
-  // la main et ne se joue seule jusqu'au bout.
-  transitionCommit: 0.3,
-  // Vitesse maximale de la transition, en fraction de la course par seconde :
-  // elle ne peut pas se jouer en moins de 1 / cette valeur.
-  transitionSpeed: 0.38,
+  transitionHold: 400,
+  // Part du chapitre que l'utilisateur scrube avant que la page ne bascule
+  // et ne s'envole d'elle-même jusqu'à la station suivante.
+  transitionCommit: 0.25,
+  // Durée du vol, en secondes : c'est Lenis qui le joue, en déplaçant
+  // réellement la page. Généreuse — c'est là que la chorégraphie se lit, le
+  // scrub n'en montrant que le premier quart.
+  transitionFlight: 2.6,
+  // Nerf de la courbe du vol : la pente qu'elle atteint en son milieu, en
+  // multiples de sa pente moyenne. 3 est la cubique, et c'est ce qu'elle
+  // valait — une courbe en S qui part de rien, se jette au milieu, puis
+  // s'arrête net. Le vol reprend un geste déjà lancé : cette relance au
+  // centre est ce qui se lisait comme de la nervosité. 1,6 est à peu près la
+  // sinusoïdale, la plus douce des courbes en S qui tienne encore debout.
+  //
+  // Puis 1,3, et la raison est dans la composition : la courbe du vol n'est
+  // pas seule, elle se multiplie par celle du chapitre (`transitionPunch`) et,
+  // sur la plaquette, par celle de l'éclaté. Trois S en cascade, et chacune
+  // raidit le milieu de la précédente. Celle-ci est la plus en amont des
+  // trois : c'est là que l'adoucissement coûte le moins cher en lisibilité.
+  transitionPunchFlight: 1.3,
   // Souplesse de l'approche : part de l'écart restant rattrapée à chaque
   // image. Plus c'est bas, plus la transition se pose longuement sur sa
   // station au lieu d'y arriver franchement.
-  transitionEase: 0.055,
+  //
+  // Léger, maintenant que l'inertie vient de Lenis : ce lissage-ci ne sert
+  // plus qu'à ne pas sauter d'une image à l'autre. Empilé sur celui de
+  // Lenis, un lissage appuyé se lirait comme un retard — la page a bougé, la
+  // scène suit.
+  transitionEase: 0.2,
   // Nerf de la courbe : la pente qu'elle atteint en son milieu. Bas, le
   // mouvement est égal et posé ; haut, il s'élance au centre et se pose plus
   // doucement aux deux bouts. 3 retrouve la cubique d'origine.
   transitionPunch: 2.4,
+  // Nerf des trois temps de l'éclaté — voir eclateEase. Plus doux que la
+  // chorégraphie commune : ouvrir une pièce n'est pas la faire glisser.
+  eclatePunch: 1.5,
   // Fenêtre d'extinction des forets décoratifs, en part du premier chapitre.
   // Tôt et court : ils libèrent le cadre pour la bascule du héros.
   decorFadeFrom: 0.06,
@@ -1821,11 +2159,16 @@ gGroup.add(settings, 'groupScale', 0.5, 20, 0.01).name('échelle')
 gGroup.add(settings, 'spinSpeed', 0, 2, 0.01).name('rotation (base)')
 gGroup.add(settings, 'spinScrollBoost', 0, 40, 0.5).name('accélération au scroll')
 gGroup.add(settings, 'transitionRange', 200, 3000, 50).name('course de transition (px)')
+  .onChange(layoutScroll)
 gGroup.add(settings, 'transitionHold', 0, 2000, 25).name('pause par section (px)')
+  .onChange(layoutScroll)
 gGroup.add(settings, 'transitionCommit', 0.05, 0.9, 0.01).name('part scrubée avant bascule')
-gGroup.add(settings, 'transitionSpeed', 0.1, 4, 0.05).name('vitesse max (course/s)')
-gGroup.add(settings, 'transitionEase', 0.01, 0.2, 0.005).name('souplesse de l’approche')
-gGroup.add(settings, 'transitionPunch', 1.5, 4, 0.1).name('nerf de la courbe')
+gGroup.add(settings, 'transitionFlight', 0.3, 5, 0.1).name('durée du vol (s)')
+gGroup.add(settings, 'transitionPunchFlight', 1, 4, 0.1).name('nerf du vol')
+gGroup.add(settings, 'transitionEase', 0.01, 0.6, 0.005).name('souplesse de l’approche')
+gGroup.add(lenis.options, 'duration', 0.3, 3, 0.05).name('inertie du défilement (s)')
+gGroup.add(settings, 'transitionPunch', 1.5, 4, 0.1).name('nerf de la chorégraphie')
+gGroup.add(settings, 'eclatePunch', 1, 4, 0.1).name('nerf de l’éclaté')
 gGroup.add(settings, 'decorFadeFrom', 0, 0.9, 0.01).name('décor : début extinction')
 gGroup.add(settings, 'decorFadeTo', 0.05, 1, 0.01).name('décor : fin extinction')
 
@@ -1981,6 +2324,9 @@ for (const d of drills) {
     ge.add(d.cfg.eclate.cadre, 'y', -50, 150, 0.5).name('pointe Y ouverte (%)')
     ge.add(d.cfg.eclate, 'tours', 0, 2, 0.01).name('tours/s en plus (tête)')
     ge.add(d.cfg.eclate, 'frein', 0, 1, 0.01).name('régime restant (ouvert)')
+    ge.add(d.cfg.eclate, 'berceau', 0, 0.4, 0.005).name('bercement — roulis (rad)')
+    ge.add(d.cfg.eclate, 'balance', 0, 0.2, 0.005).name('bercement — inclinaison (rad)')
+    ge.add(d.cfg.eclate, 'berceauDuree', 2, 30, 0.5).name('bercement — période (s)')
     ge.add(d.cfg.eclate, 'suivi', 0, 2, 0.01).name('suivi du curseur (tête)')
     ge.add(d.cfg.eclate, 'sortie', 0, 6, 0.05).name('sortie du fût (longueurs)')
     ge.add(d.cfg.eclate, 'arret', -Math.PI, Math.PI, 0.01).name('angle d’arrêt (tête)')
@@ -2024,6 +2370,36 @@ hotspots.forEach((h, i) => {
   g.add(h.cfg.label, 'w', 120, 500, 1).name('largeur du texte').onChange(layoutDetails)
   g.add(h.cfg, 'cote', ['gauche', 'droite']).name('côté du filet').onChange(layoutDetails)
 })
+
+/* La forge : ce que devient la plaquette une fois légendée. Deux moitiés,
+   et le dossier le dit — la matière d'abord, le fil ensuite. */
+const gForge = gui.addFolder('Forge de la plaquette')
+const redessineForge = () => drills.forEach((d) => (d.forgeAt = -1))
+gForge.addColor(settings.forge, 'base').name('noir du carbure').onChange(redessineForge)
+gForge.add(settings.forge, 'rough', 0, 1, 0.01).name('rugosité').onChange(redessineForge)
+gForge.add(settings.forge, 'metal', 0, 1, 0.01).name('métallicité').onChange(redessineForge)
+gForge.add(settings.forge, 'env', 0, 2, 0.01).name('réflexion HDRI').onChange(redessineForge)
+gForge.add(settings.forge, 'decalage', 0.05, 0.95, 0.01).name('part du noircissement')
+gForge.add(settings.forge, 'noircissement', 0.02, 2, 0.02).name('noircissement (s)')
+gForge.add(settings.forge, 'remplissage', 0.05, 4, 0.05).name('remplissage des arêtes (s)')
+gForge.addColor(settings.forge, 'filColor').name('couleur du fil')
+  .onChange((v) => forgeUniforms.uForgeEdge.value.set(v))
+gForge.add(settings.forge, 'filGlow', 0, 8, 0.05).name('intensité du fil')
+  .onChange((v) => (forgeUniforms.uForgeGlow.value = v))
+gForge.add(settings.forge, 'filWidth', 1, 40, 0.5).name('largeur du fil')
+  .onChange((v) => (forgeUniforms.uForgeWidth.value = v))
+gForge.add(settings.forge, 'filSeuil', 0, 1, 0.01).name('seuil du fil')
+  .onChange((v) => (forgeUniforms.uForgeSeuil.value = v))
+gForge.add(settings.forge, 'filHalo', 0, 2, 0.01).name('halo autour du fil')
+  .onChange((v) => (forgeUniforms.uForgeHalo.value = v))
+gForge.add(settings.forge, 'chauffe', 0, 2, 0.01).name('chauffe d’ensemble')
+  .onChange((v) => (forgeUniforms.uForgeWarm.value = v))
+gForge.add(settings.forge, 'grainScale', 200, 6000, 10).name('grain — finesse')
+  .onChange((v) => (forgeUniforms.uForgeGrainScale.value = v))
+gForge.add(settings.forge, 'grainBump', 0, 3, 0.01).name('grain — relief')
+  .onChange((v) => (forgeUniforms.uForgeGrainBump.value = v))
+gForge.add(settings.forge, 'grainRough', 0, 1, 0.01).name('grain — rugosité')
+  .onChange((v) => (forgeUniforms.uForgeGrainRough.value = v))
 
 const gLaser = gui.addFolder('Lasers')
 gLaser.add(settings, 'laserVisible').name('visibles')
@@ -2114,6 +2490,7 @@ function resize() {
   )
 
   readFrameRect()
+  layoutScroll()
   drills.forEach(applyDrillScale)
   placeDrill()
   layoutLasers(laserSweep)
@@ -2184,6 +2561,22 @@ const clamp01 = (v) => Math.min(Math.max(v, 0), 1)
 
 /** La courbe de la chorégraphie, dosée par le réglage. */
 const choreoEase = (t) => easePow(t, settings.transitionPunch)
+
+/**
+ * La courbe des trois temps de l'éclaté : ouverture, recadrage, annotations.
+ *
+ * Elle était cubique — la même `easeInOut` que partout ailleurs —, et c'est
+ * ce qui faisait claquer le décrochage de la tête. Trois pentes s'y
+ * multiplient : celle du vol, celle du chapitre, puis celle-ci. Une cubique
+ * au bout de la chaîne atteint trois fois sa pente moyenne en son milieu, et
+ * ces trois-là se cumulent — la tête ne se détachait pas, elle sautait.
+ *
+ * Plus douce que la chorégraphie elle-même, et c'est voulu : les autres
+ * sections font glisser un foret d'un bout du cadre à l'autre, celle-ci
+ * ouvre une pièce. Ce n'est pas le même geste, il n'a pas à avoir le même
+ * nerf.
+ */
+const eclateEase = (t) => easePow(t, settings.eclatePunch)
 
 /** Avancement d'un temps de la chorégraphie, adouci, entre deux bornes. */
 const phase = (v, a, b) => choreoEase(clamp01((v - a) / (b - a)))
@@ -2353,6 +2746,61 @@ function drillHalfLength(d) {
  * haut, 100 % à droite / en bas, 50 % au centre. Les valeurs sortent largement
  * de 0..100, le foret étant en fond perdu — son centre tombe hors de l'écran.
  */
+/* ---------- La dernière section : le reel ----------
+
+   Un bloc de page, et non un plan de la scène : un aplat et une vidéo ne
+   demandent aucun rendu 3D, et une vidéo passée en texture coûterait un
+   transfert GPU par image pour exactement la même image.
+
+   Sa montée n'est pas écrite ici. Il est dans le flux, après la piste, et
+   c'est le défilement du document qui le fait passer par-dessus la scène
+   épinglée — le navigateur compose, il n'y a rien à synchroniser. Ne reste
+   donc que la lecture, qui est un interrupteur : d'où la garde sur
+   `reelPlaying`, un play() à chaque image rendant la promesse soixante fois
+   par seconde, pour rien.                                                 */
+
+const reelVideo = document.querySelector('.reel__video')
+
+// Trois états, et il en faut bien trois. `reelWanted` est ce que le
+// défilement demande, `reelAwake` si la fenêtre est devant nous, et
+// `reelActual` ce que l'élément fait réellement. Les deux premiers se
+// décident séparément — l'un au scroll, l'autre au focus — et c'est leur
+// produit qui pilote le troisième.
+//
+// Un seul drapeau ne suffisait pas : mettre la vidéo en pause au départ du
+// focus aurait menti au suiveur du défilement, qui l'aurait crue toujours en
+// lecture et n'aurait plus jamais rien relancé au retour.
+let reelWanted = false
+let reelAwake = !document.hidden
+let reelActual = false
+
+function syncReel() {
+  if (!reelVideo) return
+  const play = reelWanted && reelAwake
+  if (play === reelActual) return
+  reelActual = play
+  if (play) {
+    // La lecture automatique peut être refusée — c'est une promesse, et elle
+    // est rejetée sans bruit si le navigateur n'en veut pas. On ne la laisse
+    // pas remonter en erreur non capturée pour autant.
+    reelVideo.play().catch(() => {})
+  } else {
+    // En pause, et sans retour au début : une vidéo d'une minute vingt ne se
+    // regarde pas en trois fois depuis le générique.
+    reelVideo.pause()
+  }
+}
+
+/**
+ * @param {number} t  part de l'écran que le reel recouvre, de 0 à 1
+ */
+function driveReel(t) {
+  // La vidéo part une fois la section posée, pas pendant qu'elle monte :
+  // c'est le propos de la section, pas un décor de sa transition.
+  reelWanted = t > 0.98
+  syncReel()
+}
+
 function placeDrill() {
   // Rapprochement du centre : 0 quand la souris est en bas à droite, 1 quand
   // elle est en haut à gauche — la même convention que l'étirement des
@@ -2675,14 +3123,14 @@ whenAllLoaded(() => {
 
 /* ---------- Fraisage piloté par le défilement ----------
 
-   Deux sources, parce que la page ne défile pas encore : les événements de
-   molette, qui arrivent même sans contenu à faire défiler, et le défilement
-   réel s'il y en a un. Les deux alimentent le même compteur de pixels, donc
-   le jour où la page s'allonge — avec Lenis ou non — rien ne change ici.
+   Le défilement est celui du document, et rien d'autre : la page est haute
+   pour de bon, `html` ne masque plus son débordement, et la molette comme le
+   doigt sont rendus au navigateur. Ce qui se lisait ici n'est donc plus un
+   compteur que l'on nourrissait d'événements, mais `scrollY`.
 
-   Le lissage est volontairement dissymétrique : attaque rapide pour que le
-   foret accélère sous le doigt, retombée lente pour qu'il redescende en
-   roue libre. C'est ce décalage qui donne la sensation d'inertie.          */
+   Le lissage du régime de l'outil est volontairement dissymétrique : attaque
+   rapide pour que le foret accélère sous le doigt, retombée lente pour qu'il
+   redescende en roue libre. C'est ce décalage qui donne l'inertie.        */
 
 // Vitesse de référence, en pixels par seconde, à laquelle le gain est atteint.
 const SCROLL_REF = 2600
@@ -2694,27 +3142,34 @@ let lastScrollY = window.scrollY
 /* ---------- Pilotage de la transition ----------
 
    Deux régimes, et c'est volontaire. Au début d'un chapitre le défilement
-   pilote l'animation image par image : l'utilisateur sent qu'il la tient, il
-   en est l'auteur. Passé un seuil, le chapitre « bascule » — il se joue seul
-   jusqu'à sa station d'arrivée, et le défilement est ignoré le temps du vol.
+   pilote l'animation au pixel : l'utilisateur sent qu'il la tient, il en est
+   l'auteur. Passé un seuil, le chapitre « bascule » — et c'est la **page**
+   qui s'envole jusqu'à la station suivante.
+
+   C'est la différence avec la première version de cette bascule. Elle
+   déplaçait l'animation sans déplacer la page, ce qui demandait de simuler
+   le défilement : la barre ne disait plus où l'on était. Ici le vol est un
+   `scrollTo` de Lenis — la page va réellement là où la station se trouve, et
+   l'animation suit, puisqu'elle ne lit que `scrollY`. Rien à synchroniser,
+   et la barre reste honnête.
 
    Sans cette bascule on peut lâcher la molette au milieu d'une chorégraphie
    et rester planté dans un entre-deux que personne n'a dessiné : un foret à
-   moitié couché, deux fiches à moitié visibles. Les états intermédiaires sont
-   des passages, pas des destinations.
+   moitié couché, deux fiches à moitié visibles. Les états intermédiaires
+   sont des passages, pas des destinations.                                */
 
-   Au moment de basculer, le compteur est recalé sur la station d'arrivée.
-   C'est ce qui fait que le chapitre suivant se scrube immédiatement, au lieu
-   de demander d'abord de rattraper le retard du compteur.                  */
-
-// Avancement de la transition, en pixels défilés vers le bas. Signé : remonter
-// le défait. `html` est en overflow:hidden, donc la molette et le doigt sont
-// les seules sources réelles ; le défilement natif est quand même pris en
-// compte, pour le jour où la page s'allongera.
+// Avancement de la transition, en pixels défilés — c'est `scrollY`, borné à
+// la course.
 let transitionPixels = 0
 let transition = 0 // le même, lissé, de 0 au nombre de chapitres
 
-// La station où la scène se repose, et le vol automatique qui l'y mène.
+// La station où la scène se repose, et le vol qui l'y mène. Il y en a une
+// par chapitre, et pas une de plus : le reel n'en est pas une.
+//
+// Il n'est pas une chorégraphie — c'est la page qui le fait monter — et il
+// arrive donc au défilement, comme n'importe quelle section de n'importe
+// quelle page. Le faire basculer reviendrait à décider à la place du lecteur
+// d'un geste qui n'a rien à jouer.
 let station = 0
 let committing = false
 
@@ -2723,86 +3178,118 @@ function chapterCost() {
   return settings.transitionHold + settings.transitionRange
 }
 
-/**
- * Le compteur qui demanderait cet avancement — l'inverse d'askedChapters.
- *
- * Il sert au recalage de la bascule : exprimer ce qui dépasse du geste en
- * chapitres, et non en pixels, est le seul moyen de le reporter sur la
- * nouvelle station. Les deux échelles ne sont pas les mêmes — une pause
- * sépare chaque chapitre —, et mélanger l'une et l'autre faisait osciller la
- * scène entre deux stations.
- */
-function pixelsFor(chapters) {
-  const c = Math.min(Math.max(chapters, 0), CHAPTERS)
-  const n = Math.min(Math.floor(c), CHAPTERS)
-  const frac = c - n
-  return n * chapterCost() + (frac > 0 ? settings.transitionHold + frac * settings.transitionRange : 0)
+/** La course des chapitres, en pixels de défilement. */
+function totalCourse() {
+  return chapterCost() * CHAPTERS
+}
+
+/** Où la page doit être pour que la station k soit en place. */
+function stationPixels(k) {
+  return k * chapterCost()
 }
 
 /**
- * Ce que le compteur demande, en chapitres.
+ * Ce que le défilement demande, en chapitres.
  *
  * Chaque chapitre s'ouvre sur une pause : les premiers pixels défilés après
  * une station ne font rien avancer. C'est ce qui donne à chaque section le
  * temps d'être lue, au lieu d'être survolée en passant.
+ *
+ * `transitionPixels` étant borné à la course, la montée du reel rend
+ * toujours CHAPTERS : la bascule y voit une station atteinte, et se tait.
  */
 function askedChapters() {
   const cost = chapterCost()
   const n = Math.min(Math.floor(transitionPixels / cost), CHAPTERS)
   const within = transitionPixels - n * cost
-  const course = Math.max(within - settings.transitionHold, 0) / Math.max(settings.transitionRange, 1)
-  return Math.min(n + course, CHAPTERS)
+  const run = Math.max(within - settings.transitionHold, 0) / Math.max(settings.transitionRange, 1)
+  return Math.min(n + run, CHAPTERS)
 }
 
-function pushScroll(delta) {
-  // Le régime du foret suit le geste dans tous les cas : même pendant le vol,
-  // fraiser plus fort répond au doigt.
-  scrollPixels += Math.abs(delta)
+/* ---------- La hauteur de la page ----------
 
-  // Le compteur, lui, est sourd pendant le vol. Sinon le défilement continue
-  // d'y entrer et mange la pause du chapitre suivant : on enchaîne les
-  // sections sans jamais s'arrêter dessus. Ce que le geste voulait de plus
-  // est déjà reporté au moment de la bascule, un geste ample traverse donc
-  // bien plusieurs chapitres — mais chacun joué en entier.
-  if (committing) return
+   La scène est épinglée — canvas, héros, fiches, annotations sont tous en
+   `position: fixed` —, donc rien d'elle ne fait de hauteur. C'est la piste
+   qui en fait : un bloc vide, haut de toute la course, qui donne au document
+   de quoi défiler pendant que la scène se joue sur place.
 
-  const course = chapterCost() * CHAPTERS
-  transitionPixels = Math.min(Math.max(transitionPixels + delta, 0), course)
+   Puis le reel, dans le flux juste après, haut d'un écran. Il monte donc par
+   dessus la scène épinglée au seul fait du défilement, sans une ligne de
+   JavaScript — c'est l'idiome du site cité en référence, et c'est aussi le
+   plus solide : le navigateur compose, il n'y a rien à synchroniser.
+
+   La piste mesure la course **plus un écran** : le dernier écran de piste est
+   celui que le reel met à monter, et sans lui il commencerait à recouvrir la
+   dernière section avant qu'elle ait fini de se jouer.                    */
+
+function layoutScroll() {
+  // La course, l'écran que le reel met à monter, et le biseau.
+  //
+  // Le biseau n'est pas un détail de forme ici : le reel entre par son coin
+  // droit, qui est plus haut que son bord gauche de toute cette valeur. Sans
+  // elle dans le compte, le coin jaune était déjà monté d'un quart d'écran
+  // au moment où la dernière station se pose — les annotations s'effaçaient
+  // avant d'avoir paru, et la section s'arrêtait sur une pièce nue barrée de
+  // jaune. La piste doit mener jusqu'à la station, pas jusqu'à son abord.
+  if (runway) {
+    runway.style.height = `${totalCourse() + window.innerHeight + reelBevel()}px`
+  }
+  // La marge négative du reel lui rend ce que le biseau lui ajoute : sa place
+  // dans le flux est celle d'un bloc haut d'un écran, ni plus ni moins.
+  if (reel) reel.style.setProperty('--bevel', `${reelBevel()}px`)
 }
 
-window.addEventListener('wheel', (e) => pushScroll(e.deltaY), { passive: true })
+// Au rechargement, le navigateur restaure la position de défilement — et la
+// scène se retrouverait montée au milieu d'un chapitre, sans la révélation
+// qui la précède. On reprend la main : la page s'ouvre sur son héros.
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual'
 
-// Sur mobile il n'y a ni molette ni défilement de document — la page tient
-// dans l'écran — donc rien n'alimenterait la transition. Le glissement du
-// doigt la nourrit à son tour, et le preventDefault coupe au passage le
-// rebond élastique du navigateur, qui décollait le texte du haut de l'écran.
-let lastTouchY = null
 
-window.addEventListener('touchstart', (e) => {
-  lastTouchY = e.touches[0]?.clientY ?? null
+window.addEventListener('scroll', () => {
+  const y = window.scrollY
+  // Le régime de l'outil suit le geste dans les deux sens : remonter fraise
+  // autant que descendre.
+  scrollPixels += Math.abs(y - lastScrollY)
+  lastScrollY = y
+  transitionPixels = Math.min(Math.max(y, 0), totalCourse())
 }, { passive: true })
 
-window.addEventListener('touchmove', (e) => {
-  const y = e.touches[0]?.clientY
-  if (lastTouchY === null || y === undefined) return
-  // Doigt qui remonte = défilement vers le bas, comme une molette positive.
-  pushScroll(lastTouchY - y)
-  lastTouchY = y
-  e.preventDefault()
-}, { passive: false })
+// Et une fois au montage : un rechargement peut arriver avec la page déjà
+// défilée, et l'événement, lui, n'arrive qu'au geste suivant.
+transitionPixels = Math.min(Math.max(window.scrollY, 0), totalCourse())
 
-window.addEventListener('touchend', () => (lastTouchY = null), { passive: true })
+/**
+ * Scrub tant qu'on reste près de la station, vol au-delà.
+ *
+ * Appelée une fois par image, après que `scrollY` a été relu.
+ */
+function driveStations() {
+  if (committing) {
+    // Garde-fou : `onComplete` est la voie normale, mais un vol interrompu —
+    // un `scrollTo` concurrent, une ancre — laisserait la bascule verrouillée
+    // pour de bon. Arrivé à destination, on rend la main quoi qu'il arrive.
+    if (Math.abs(window.scrollY - stationPixels(station)) < 1.5) committing = false
+    return
+  }
 
-window.addEventListener(
-  'scroll',
-  () => {
-    pushScroll(window.scrollY - lastScrollY)
-    lastScrollY = window.scrollY
-  },
-  { passive: true },
-)
+  const asked = askedChapters()
+  const away = asked - station
+  const next = away >= settings.transitionCommit ? station + 1
+    : away <= -settings.transitionCommit ? station - 1
+    : station
 
-/** Facteur multiplicateur de la vitesse de rotation, 1 au repos. */
+  if (next === station || next < 0 || next > CHAPTERS) return
+
+  station = next
+  committing = true
+  lenis.scrollTo(stationPixels(station), {
+    duration: settings.transitionFlight,
+    lock: true, // le défilement est ignoré le temps du vol
+    easing: (t) => easePow(t, settings.transitionPunchFlight),
+    onComplete: () => (committing = false),
+  })
+}
+
 function spinBoost(dt) {
   const instant = scrollPixels / Math.max(dt, 1e-3)
   scrollPixels = 0
@@ -2844,6 +3331,10 @@ const FRAME_TOLERANCE = FRAME_BUDGET * 0.25
 let accumulated = 0
 
 function tick(now) {
+  // Lenis avance sur la même horloge que le rendu : une seule boucle, donc
+  // la position de défilement et l'image qu'on en tire sont du même instant.
+  lenis.raf(now)
+
   if (!running) return
   requestAnimationFrame(tick)
 
@@ -2908,51 +3399,16 @@ function tick(now) {
   const rollTilt = -current.x * settings.tilt
   const pitchTilt = current.y * settings.tilt
 
-  // Avancement de la transition, lissé : la molette arrive par à-coups, et la
-  // sortie des forets doit rester un mouvement continu.
-  // Pendant le vol, la station tient la cible. À l'atterrissage, ce qui
-  // restait du geste — reporté au moment de la bascule — est relu et relance
-  // aussitôt le chapitre suivant s'il dépasse encore le seuil.
-  if (committing && Math.abs(transition - station) < 0.004) {
-    committing = false
-    if (Math.abs(askedChapters() - station) < settings.transitionCommit) {
-      transitionPixels = pixelsFor(station)
-    }
-  }
+  // Scrub, puis vol : c'est ici que la bascule décide, une fois `scrollY`
+  // relu par l'écouteur.
+  driveStations()
 
-  // Scrub tant qu'on reste près de la station, bascule au-delà. Recaler le
-  // compteur sur la nouvelle station fait que le chapitre suivant commence à
-  // se scruber tout de suite, et qu'ensuite `askedChapters()` vaut la station pendant
-  // tout le vol.
-  if (!committing) {
-    const asked = askedChapters()
-    const away = asked - station
-    const next = away >= settings.transitionCommit ? station + 1
-      : away <= -settings.transitionCommit ? station - 1
-      : station
-
-    if (next !== station && next >= 0 && next <= CHAPTERS) {
-      // Ce qui dépasse du geste est reporté sur la nouvelle station : un
-      // geste ample traverse ainsi plusieurs chapitres d'affilée, chacun joué
-      // en entier. Ce qui reste en deçà du seuil est oublié.
-      const dir = next - station
-      const beyond = asked - (station + dir * settings.transitionCommit)
-      const over = dir > 0 ? Math.max(beyond, 0) : Math.min(beyond, 0)
-
-      station = next
-      committing = true
-      transitionPixels = pixelsFor(station + over)
-    }
-  }
-
-  // Le lissage donne la souplesse, le plafond garantit que la chorégraphie se
-  // joue vraiment. Sans lui, un geste d'un seul tenant — typiquement une
-  // remontée au trackpad — vide le compteur d'un coup et les trois temps
-  // s'enchaînent en trois dixièmes de seconde : on ne lit plus un mouvement,
-  // on voit un saut.
-  const eased = ((committing ? station : askedChapters()) - transition) * settings.transitionEase
-  const cap = settings.transitionSpeed * frameDt
-  transition += Math.max(-cap, Math.min(cap, eased))
+  // Avancement de la transition, lissé. Un lissage léger, et non un plafond :
+  // l'inertie vient de Lenis, en amont, et la scène n'a plus qu'à ne pas
+  // sauter d'une image à l'autre. Un plafond, sous défilement réel,
+  // laisserait la page partir devant la scène — on verrait la barre arriver
+  // en bas alors que le foret en est encore au deuxième chapitre.
+  transition += (askedChapters() - transition) * settings.transitionEase
 
   // Chaque chapitre lit sa propre unité de la course : le premier de 0 à 1,
   // le deuxième de 1 à 2, et ainsi de suite. `chapters[0]` n'existe pas —
@@ -2960,6 +3416,21 @@ function tick(now) {
   const chapters = [0]
   for (let k = 1; k <= CHAPTERS; k++) chapters[k] = choreoEase(clamp01(transition - (k - 1)))
   const exit = chapters[1]
+
+  // ---- Le reel ----
+  //
+  // Il n'est plus piloté : il est dans le flux, et c'est le défilement qui le
+  // fait monter par-dessus la scène épinglée. Reste à savoir **de combien**
+  // il la recouvre — la plaquette s'éteint derrière lui, et ses annotations
+  // avec. Cela se lit sur `scrollY` seul, sans interroger la mise en page.
+  // Le recouvrement part de la dernière station — le reel n'est pas encore à
+  // l'écran, la piste va jusque-là — et dure le temps que son coin droit
+  // traverse la hauteur de l'écran **plus** le biseau, puisque c'est de
+  // cette hauteur-là qu'il a à monter.
+  const mur = clamp01(
+    (window.scrollY - totalCourse()) / Math.max(window.innerHeight + reelBevel(), 1),
+  )
+  driveReel(mur)
 
   // Avancement de la bascule. Seul le foret qui reste la joue ; les autres
   // ont déjà quitté le champ quand elle commence.
@@ -3071,7 +3542,7 @@ function tick(now) {
     // s'immobiliser — deux gestes vifs à la suite, sans respiration entre
     // les deux. Elle part maintenant de rien, et se pose de même.
     d.split = d.cfg.eclate
-      ? easeInOut(clamp01((arrive - posed) / Math.max(1 - posed, 1e-3)))
+      ? eclateEase(clamp01((arrive - posed) / Math.max(1 - posed, 1e-3)))
       : 0
 
     // Le cinquième chapitre : le recadrage, puis les annotations. Deux temps
@@ -3085,7 +3556,7 @@ function tick(now) {
     // ensemble. C'est le « puis » de la demande — on vide le cadre, on pose
     // la pièce, et seulement là on écrit dessus.
     d.final = d.cfg.eclate
-      ? easeInOut(clamp01(depart / Math.max(settings.detailsFrom, 1e-3)))
+      ? eclateEase(clamp01(depart / Math.max(settings.detailsFrom, 1e-3)))
       : 0
 
     // Les annotations arrivent une fois la pièce posée, et la pièce s'arrête
@@ -3094,7 +3565,7 @@ function tick(now) {
     // points passeraient derrière l'un après l'autre, filets traversant la
     // pièce. On ne fait pas tourner ce qu'on est en train de légender.
     d.details = d.cfg.eclate
-      ? easeInOut(clamp01((depart - settings.detailsFrom) /
+      ? eclateEase(clamp01((depart - settings.detailsFrom) /
           Math.max(1 - settings.detailsFrom, 1e-3)))
       : 0
 
@@ -3113,13 +3584,51 @@ function tick(now) {
       // rotation du spinner, qu'il ne remplace pas. C'est ce décalage de
       // régime, et non sa vitesse propre, qui dit que la tête s'est
       // détachée — il suffit donc qu'il soit lisible, pas qu'il soit rapide.
-      d.headSpin += Math.PI * 2 * d.cfg.eclate.tours * d.split * (1 - d.details) * boost * frameDt
+      d.headSpin += TAU * d.cfg.eclate.tours * d.split * (1 - d.details) * boost * frameDt
+      // L'horloge du bercement, en tours. Elle avance toujours, même quand la
+      // tête n'est pas posée : la reprendre à zéro ferait repartir la pièce
+      // d'un sursaut chaque fois qu'on revient sur la section.
+      d.idle += frameDt / Math.max(d.cfg.eclate.berceauDuree, 0.1)
+      // La forge en deux temps : la pièce noircit d'abord, ses taillants
+      // s'allument ensuite. Un seul avancement les jouait ensemble, et le
+      // fil naissait sur un carbure encore clair — on ne voyait ni l'un ni
+      // l'autre. `decalage` est la part du temps que prend le noircissement.
+      const coupe = Math.min(Math.max(settings.forge.decalage, 0.05), 0.95)
+
+      // Les deux temps de la forge sont amortis de la même façon, avec deux
+      // constantes différentes : le noircissement est un basculement, le
+      // remplissage une coulée. Relevé avant amortissement, le noir passait
+      // de 5 à 95 % en 178 ms — un clignotement, pas une matière qui change.
+      const noirCible = easeInOut(clamp01(d.details / coupe))
+      const suiviNoir = 1 - Math.exp(-frameDt / Math.max(settings.forge.noircissement, 0.02))
+      d.noir += (noirCible - d.noir) * suiviNoir
+      d.forge.noir.value = d.noir
+
+      // Le feu ne suit pas le défilement au pixel : il le poursuit.
+      //
+      // Le défilement donne la consigne, un suiveur du premier ordre la
+      // rejoint avec sa propre constante de temps — la coulée continue donc
+      // de monter après que la station s'est posée, au lieu de s'arrêter net
+      // avec elle. C'est ce qu'il fallait : les deux temps de la forge
+      // tiennent dans le dernier tiers du chapitre, soit une seconde pour
+      // noircir *et* remplir, et un remplissage d'une seconde ne se lit pas.
+      //
+      // Le défilement garde la main pour autant — c'est lui qui fixe la
+      // cible, et remonter la fait redescendre. Rien ici ne se joue tout
+      // seul, tout est seulement amorti.
+      const cible = easeInOut(clamp01((d.details - coupe) / (1 - coupe)))
+      const suivi = 1 - Math.exp(-frameDt / Math.max(settings.forge.remplissage, 0.05))
+      d.feu += (cible - d.feu) * suivi
+      d.forge.feu.value = d.feu
       applySplit(d)
       // Les filets ne se recalculent que quand il y a quelque chose à voir.
       if (d.details > 0.001) placeDetails(d)
       // `headBox` dit que la tête est là : sans elle les filets viseraient le
       // coin de l'écran, et il vaut mieux ne rien montrer.
-      document.body.classList.toggle('is-details', d.details > 0.02 && !!d.headBox)
+      document.body.classList.toggle(
+        'is-details',
+        d.details > 0.02 && !!d.headBox && mur < 0.02,
+      )
     }
 
     // Le foret du héros joue la bascule ; les autres s'éteignent sur place,
@@ -3173,6 +3682,12 @@ function tick(now) {
     // en fond perdu, alors que sa place n'est que dans sa section.
     d.dim = d.hero ? 1 : d.cfg.decor === false ? lit : Math.max(decor, lit)
 
+    // La photographie prend toute la place au dernier chapitre. La plaquette
+    // s'éteint donc derrière elle, au lieu de rester allumée dans son dos :
+    // elle est longue, pointée vers l'œil, et sa queue finirait par percer
+    // le plan de la photo au moindre changement de cadrage.
+    if (d.cfg.eclate) d.dim *= 1 - mur
+
     // Une fois sorti du cadre par la gauche, il n'a plus rien à y faire.
     d.gone = d.leave > 0.995
 
@@ -3191,7 +3706,12 @@ function tick(now) {
       // suit ce qui est réellement à l'écran.
       d.pivot.visible =
         settings.drillVisible && d.cfg.visible && glow > 0.001 && !d.gone
+      // L'aspect commun vient d'écraser la plaquette noircie : à réécrire.
+      d.forgeAt = -1
     }
+
+    // Après l'aspect commun, donc : la forge s'y superpose.
+    applyForge(d, d.noir ?? 0)
 
     // Le suivi du curseur s'éteint au redressement — une pièce qu'on regarde
     // de face ne doit plus osciller — mais **pas** pendant la mise à plat.
@@ -3283,9 +3803,23 @@ function stop() {
   fpsEl.textContent = 'en pause' // sinon le compteur gèle sur sa dernière valeur
 }
 
-window.addEventListener('focus', start)
-window.addEventListener('blur', stop)
-document.addEventListener('visibilitychange', () => (document.hidden ? stop() : start()))
+/**
+ * La fenêtre est-elle devant nous.
+ *
+ * La vidéo s'arrête avec le rendu, et pour la même raison : une page qu'on a
+ * quittée n'a pas à continuer de décoder soixante images par seconde dans le
+ * dos de l'utilisateur. Appelée explicitement, et non laissée à la boucle —
+ * la boucle est justement ce qui vient de s'arrêter.
+ */
+function setAwake(on) {
+  reelAwake = on
+  syncReel()
+  on ? start() : stop()
+}
+
+window.addEventListener('focus', () => setAwake(true))
+window.addEventListener('blur', () => setAwake(false))
+document.addEventListener('visibilitychange', () => setAwake(!document.hidden))
 
 start()
 
