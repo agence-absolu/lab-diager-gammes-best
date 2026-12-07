@@ -308,6 +308,15 @@ const cavityUniforms = {
   uEdgeColor: { value: new THREE.Color(0xf0c23a) },
 }
 
+// Le grain du fût. Mêmes règles : partagés, pour que les curseurs agissent
+// d'un bloc sur les trois forets.
+const grainUniforms = {
+  uGrain: { value: 0.35 },
+  uGrainBump: { value: 0.35 },
+  uGrainScale: { value: 1100 },
+  uGrainTint: { value: 0.05 },
+}
+
 /**
  * Branche le terme de cavité sur un matériau standard.
  *
@@ -316,19 +325,100 @@ const cavityUniforms = {
  * gorges — c'est ce qui donne le contraste cherché, là où une occlusion
  * ambiante classique, qui ne touche que la diffuse indirecte, restait muette.
  */
-function applyCavity(material) {
+
+/*
+ * Le grain du fût, en procédural.
+ *
+ * La plaquette est rectifiée, le fût ne l'est pas : il sort de forge, et sa
+ * peau est mate et piquée là où la tête est polie. Le .glb ne porte aucune
+ * carte — et il n'y en aura pas : trois octaves de bruit de valeur sur la
+ * position **locale** du maillage suffisent, et comme la coordonnée est
+ * locale, le grain reste collé au métal pendant que le foret tourne. Une
+ * carte en espace monde aurait nagé sous la pièce.
+ *
+ * Le bruit agit sur deux termes, et pas sur la couleur :
+ *
+ * — la rugosité, qui est le vrai sujet. Sur un métal, c'est elle qui décide
+ *   si le reflet est un miroir ou une brume ;
+ * — la normale, par la pente du bruit lue en espace écran. `normal` est déjà
+ *   en espace vue à cet endroit du shader, et x/y y vont comme à l'écran :
+ *   la dérivée s'y ajoute directement, sans tangentes ni bitangentes à
+ *   transporter. C'est ce qui donne le piqué, la rugosité seule restant
+ *   plate.
+ *
+ * Le terme de teinte, lui, ne fait que mettre un peu d'inégalité dans la
+ * réflectance — un acier brut n'a pas la même pureté partout.
+ */
+const GRAIN_GLSL = /* glsl */ `
+  float grainHash(vec3 p) {
+    return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+  }
+
+  float grainNoise(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(mix(grainHash(i),                    grainHash(i + vec3(1, 0, 0)), f.x),
+          mix(grainHash(i + vec3(0, 1, 0)),    grainHash(i + vec3(1, 1, 0)), f.x), f.y),
+      mix(mix(grainHash(i + vec3(0, 0, 1)),    grainHash(i + vec3(1, 0, 1)), f.x),
+          mix(grainHash(i + vec3(0, 1, 1)),    grainHash(i + vec3(1, 1, 1)), f.x), f.y),
+      f.z);
+  }
+
+  // Trois octaves, centrées : la première donne les plages, les deux autres
+  // le piqué. Chacune pondérée, et chacune de moyenne nulle — c'est ce qui
+  // permet d'en éteindre une sans déplacer la rugosité moyenne de la pièce.
+  //
+  // px est la largeur d'un pixel mesurée dans les cellules de la première
+  // octave. Une octave dont la cellule tombe sous le pixel ne peut plus être
+  // échantillonnée : elle ne donne plus un grain mais un moiré, et c'est
+  // exactement ce qui se voyait sur les deux forets de fond — plus petits à
+  // l'écran, ils en étaient déjà là. Chacune s'éteint donc d'elle-même en
+  // approchant de sa limite, et la pièce redevient lisse au lieu de grésiller.
+  float grainFbm(vec3 p, float px) {
+    float a = (grainNoise(p)         - 0.5) * 0.55 * clamp(1.0 - px * 2.0,  0.0, 1.0);
+    float b = (grainNoise(p * 2.07)  - 0.5) * 0.30 * clamp(1.0 - px * 4.14, 0.0, 1.0);
+    float c = (grainNoise(p * 4.13)  - 0.5) * 0.15 * clamp(1.0 - px * 8.26, 0.0, 1.0);
+    return a + b + c;
+  }
+`
+
+/**
+ * @param {boolean} grain  vrai pour un fût, faux pour la plaquette — qui est
+ *                         rectifiée et doit rester lisse.
+ * @param {number} unit    ce que vaut une unité de géométrie en longueurs
+ *                         d'outil. Les trois .glb ne sont modélisés ni à la
+ *                         même unité ni à la même emprise, et une fréquence
+ *                         fixée en unités de maillage donnait donc un grain
+ *                         bien plus fin sur les forets de fond — assez fin
+ *                         pour que le motif se mette à battre. Rapportée à
+ *                         l'outil, la densité est la même sur les trois :
+ *                         c'est le même acier.
+ */
+function applyCavity(material, grain = false, unit = 1) {
+  // Deux matériaux aux mêmes réglages partagent le programme compilé : la
+  // clé du cache est faite des paramètres, et `onBeforeCompile` n'y entre
+  // pas. La plaquette, dont le matériau est en tout point celui du fût,
+  // héritait donc du shader du fût — grain compris. Relevé à l'écran : la
+  // tête était piquée comme le reste, alors que son `onBeforeCompile` ne
+  // posait aucun grain. La clé le dit maintenant.
+  material.customProgramCacheKey = () => (grain ? 'drill-grain' : 'drill-plain')
+
   material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, cavityUniforms)
+    Object.assign(shader.uniforms, cavityUniforms, grainUniforms)
+    // Propre au maillage, lui : il ne va pas dans le lot commun.
+    shader.uniforms.uGrainUnit = { value: unit }
 
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         '#include <common>\nattribute float aCavity;\nattribute float aRidge;\n' +
-          'varying float vCavity;\nvarying float vRidge;',
+          'varying float vCavity;\nvarying float vRidge;\nvarying vec3 vLocal;',
       )
       .replace(
         '#include <begin_vertex>',
-        '#include <begin_vertex>\nvCavity = aCavity;\nvRidge = aRidge;',
+        '#include <begin_vertex>\nvCavity = aCavity;\nvRidge = aRidge;\nvLocal = position;',
       )
 
     shader.fragmentShader = shader.fragmentShader
@@ -337,20 +427,50 @@ function applyCavity(material) {
         '#include <common>\nuniform float uCavity;\nuniform float uCavityContrast;\n' +
           'uniform float uCavityRough;\nuniform float uEdge;\nuniform float uEdgePower;\n' +
           'uniform float uEdgeWidth;\nuniform vec3 uEdgeColor;\n' +
-          'varying float vCavity;\nvarying float vRidge;',
+          'uniform float uGrain;\nuniform float uGrainBump;\nuniform float uGrainScale;\n' +
+          'uniform float uGrainTint;\nuniform float uGrainUnit;\n' +
+          'varying float vCavity;\nvarying float vRidge;\nvarying vec3 vLocal;\n' +
+          (grain ? GRAIN_GLSL : ''),
       )
       .replace(
         '#include <map_fragment>',
         `#include <map_fragment>
         float cav = pow(clamp(vCavity, 0.0, 1.0), uCavityContrast);
-        diffuseColor.rgb *= 1.0 - cav * uCavity;`,
+        diffuseColor.rgb *= 1.0 - cav * uCavity;
+        ${grain ? `
+        // La position, en longueurs d'outil puis en cellules de bruit. Et la
+        // largeur d'un pixel dans ces mêmes cellules, prise sur place : elle
+        // suit la taille de la pièce à l'écran, donc la distance comme
+        // l'échelle du chapitre.
+        //
+        // Le max des deux dérivées, et non fwidth : fwidth additionne déjà
+        // les deux, et la norme d'un vec3 de sommes comptait deux fois le
+        // même pas. L'empreinte sortait trois à quatre fois trop grande, et
+        // l'extinction emportait un grain qui tenait encore largement le
+        // pixel — à la bonne densité, il ne restait plus rien à l'écran.
+        vec3 gp = vLocal * uGrainUnit * uGrainScale;
+        float gpx = max(length(dFdx(gp)), length(dFdy(gp)));
+        float grain = grainFbm(gp, gpx);
+        diffuseColor.rgb *= 1.0 + grain * uGrainTint;` : ''}`,
       )
       // Un fond de gorge est moins poli qu'une arête : le reflet s'y étale,
       // ce qui creuse le contraste au lieu de simplement tout noircir.
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        roughnessFactor = clamp(roughnessFactor + cav * uCavityRough, 0.0, 1.0);`,
+        roughnessFactor = clamp(roughnessFactor + cav * uCavityRough, 0.0, 1.0);
+        ${grain ? `
+        roughnessFactor = clamp(roughnessFactor + grain * uGrain, 0.0, 1.0);` : ''}`,
+      )
+      // Le piqué : la pente du grain, lue en espace écran, inclinée dans la
+      // normale. Posé après `normal_fragment_begin`, qui est l'endroit où
+      // `normal` existe et où rien ne l'a encore consommée.
+      .replace(
+        '#include <normal_fragment_begin>',
+        `#include <normal_fragment_begin>
+        ${grain ? `
+        float bump = grainFbm(gp, gpx);
+        normal = normalize(normal + vec3(dFdx(bump), dFdy(bump), 0.0) * uGrainBump);` : ''}`,
       )
       // Liseré des taillants.
       //
@@ -486,6 +606,9 @@ function createDrill(key) {
     reveal: 0, dim: 1, glow: -1, gone: false, wasGone: false,
     pass: 0, axial: 0, leave: 0,
     poseRoll: 0, posePitch: 0,
+    // L'éclaté : avancement, et l'angle propre de la tête — qui s'intègre
+    // image par image comme `spin`, la tête tournant plus vite que le fût.
+    split: 0, headSpin: 0,
   }
   drills.push(entry)
 
@@ -515,7 +638,9 @@ function createDrill(key) {
       // La géométrie est partagée entre clones : le terme de cavité y est
       // déjà, et le recalculer coûterait pour rien.
       if (!o.geometry.getAttribute('aCavity')) computeCavity(o.geometry)
-      applyCavity(m)
+      // Le grain ne va pas sur toute la pièce : c'est le repérage de la tête,
+      // plus bas, qui dira à quels matériaux le brancher. On attend donc de
+      // savoir — compiler deux fois le même shader coûterait pour rien.
       // Départ au noir : sur un métal la couleur de base est la réflectance,
       // donc un foret noir ne renvoie rien. Il émerge en se rallumant, sans
       // passer par la transparence — qui ferait un très mauvais effet sur une
@@ -547,6 +672,19 @@ function createDrill(key) {
     spinner.scale.setScalar(1 / Math.max(size.x, size.y, size.z))
     applyDrillScale(entry)
 
+    // Qui est la tête, et qui est le fût. Repéré pour tous les forets, pas
+    // seulement pour celui qui s'ouvre : c'est de là que vient le partage des
+    // matières — la plaquette est un carbure rectifié, le fût un acier brut
+    // de forge, et les deux n'ont pas le même grain.
+    const parts = splitParts(entry, model)
+    for (const m of parts.fut) applyCavity(m.material, true, m.unit)
+    for (const m of parts.tete) applyCavity(m.material, false, m.unit)
+
+    // L'éclaté : la tête se détache du fût. Monté seulement pour le foret
+    // qui en a l'usage — c'est un remaniement de la hiérarchie, et il n'y a
+    // aucune raison de l'imposer aux trois autres.
+    if (cfg.eclate) rigSplit(entry, parts, size.y)
+
     // Le premier foret cadence la chorégraphie ; les suivants, plus lourds,
     // ne doivent pas la retenir — ils s'allument à leur arrivée, à leur tour.
     if (primary) markLoaded('model')
@@ -556,6 +694,184 @@ function createDrill(key) {
   return entry
 }
 
+/* ---------- La tête et le fût ----------
+
+   Le .glb vient de l'assemblage CAO et en garde les pièces : le corps
+   hélicoïdal, la queue, et la plaquette carbure à son bout. Des maillages
+   distincts, donc des objets qu'on peut traiter séparément — rien à
+   découper, il suffit de les reprendre par le bon bout.
+
+   La tête n'est pas nommée en dur : on prend le maillage le plus avancé sur
+   l'axe de l'outil. C'est la définition de la tête, et elle vaut pour les
+   trois fichiers — qui nomment la leur chacun à sa façon.
+
+   Ce partage sert deux fois : la matière, parce que la plaquette est un
+   carbure rectifié et le fût un acier brut de forge, et — pour le seul foret
+   qui s'ouvre — l'éclaté.                                                   */
+
+const SPLIT_CENTER = new THREE.Vector3()
+const SPLIT_BOX = new THREE.Box3()
+const SPLIT_MAT = new THREE.Matrix4()
+const SPLIT_POS = new THREE.Vector3()
+const SPLIT_QUAT = new THREE.Quaternion()
+const SPLIT_SCALE = new THREE.Vector3()
+
+/**
+ * Les maillages du foret, rangés en tête et fût.
+ *
+ * Les mesures sont prises dans le repère du spinner, où l'axe de l'outil est
+ * Y : c'est le seul endroit où « le plus avancé » a un sens.
+ */
+function splitParts(entry, model) {
+  const { spinner } = entry
+  spinner.updateWorldMatrix(true, true)
+
+  const { pivot } = entry
+  pivot.updateWorldMatrix(true, true)
+  SPLIT_MAT.copy(pivot.matrixWorld).invert()
+
+  const meshes = []
+  model.traverse((o) => {
+    if (!o.isMesh) return
+    SPLIT_BOX.setFromObject(o)
+
+    // Combien vaut une unité de géométrie, en longueurs d'outil — le pivot
+    // étant le repère où le foret mesure 1.
+    //
+    // Ça ne se déduit pas de l'échelle du spinner : entre l'attribut de
+    // position et le modèle il y a toute la chaîne des nœuds de l'assemblage
+    // CAO, et l'un des trois fichiers y porte un facteur 0,01. Pris sur la
+    // seule échelle du spinner, le grain partait quarante fois trop fin sur
+    // ce foret-là — sous le pixel, donc invisible après extinction. On lit
+    // donc la chaîne entière, telle qu'elle est.
+    SPLIT_SCALE.setScalar(1)
+    o.updateWorldMatrix(true, false)
+    SPLIT_MAT.clone().multiply(o.matrixWorld).decompose(SPLIT_POS, SPLIT_QUAT, SPLIT_SCALE)
+
+    meshes.push({
+      mesh: o,
+      material: o.material,
+      unit: SPLIT_SCALE.x,
+      bout: spinner.worldToLocal(SPLIT_BOX.max.clone()).y,
+      centre: spinner.worldToLocal(SPLIT_BOX.getCenter(SPLIT_CENTER).clone()).y,
+    })
+  })
+
+  const tete = meshes.reduce((a, b) => (b.centre > a.centre ? b : a), meshes[0])
+  return { tete: [tete], fut: meshes.filter((m) => m !== tete) }
+}
+
+/* ---------- L'éclaté ----------
+
+   Trois groupes, et l'origine de chacun choisie pour ce qu'il a à faire :
+
+   — celle de la tête est posée sur **sa pointe**, pas sur son centre. Le
+     grossissement la creuse donc vers l'arrière au lieu de la pousser vers
+     l'œil : la pointe, elle, ne bouge pas d'un pixel, et c'est elle que
+     toute la chorégraphie cadre depuis le début. Centrée, une tête cinq fois
+     plus grosse serait venue traverser le plan rapproché de la caméra ;
+   — celle du fût reste à l'origine du modèle : il n'a qu'à reculer.
+
+   Et surtout, la tête sort du spinner. Elle est désormais accrochée au pivot,
+   par un groupe de visée posé sur ce même point : il peut ainsi l'incliner
+   vers le curseur sans que cette inclinaison parte en vrille avec la rotation
+   de l'outil. Le régime propre de la tête redescend d'un cran, sur le groupe
+   intérieur, où il reprend exactement celui du spinner augmenté du sien —
+   tête rattachée ou non, l'outil tourne d'un seul tenant tant qu'il est
+   fermé.                                                                    */
+
+function rigSplit(entry, parts, length) {
+  const { pivot, spinner } = entry
+  if (!parts.fut.length) return // un seul bloc : rien à séparer
+
+  const tete = parts.tete[0]
+
+  // Le groupe de visée reprend l'échelle du spinner, qu'il ne traverse plus,
+  // et se pose sur la pointe de la tête — ramenée dans le repère du pivot.
+  const headAim = new THREE.Group()
+  headAim.scale.copy(spinner.scale)
+  headAim.position.set(0, tete.bout * spinner.scale.y, 0)
+  pivot.add(headAim)
+
+  const headPivot = new THREE.Group()
+  headPivot.rotation.y = spinner.rotation.y
+  headAim.add(headPivot)
+  // `attach`, pas `add` : la tête garde la place qu'elle occupe, et ce sont
+  // les groupes qui s'interposent. Son parent CAO porte une rotation et une
+  // échelle propres — les reprendre à la main serait les recalculer pour rien.
+  headPivot.attach(tete.mesh)
+
+  const shaftPivot = new THREE.Group()
+  spinner.add(shaftPivot)
+  for (const m of parts.fut) shaftPivot.attach(m.mesh)
+
+  entry.headAim = headAim
+  entry.headPivot = headPivot
+  entry.shaftPivot = shaftPivot
+  // La longueur de l'outil dans ce repère : l'écart du fût s'exprime en
+  // longueurs de foret, pas en unités de modèle, pour rester lisible dans le
+  // réglage comme d'un fichier à l'autre.
+  entry.splitLength = length
+  applySplit(entry)
+}
+
+const LOOK_TARGET = new THREE.Vector3()
+const LOOK_RAY = new THREE.Vector3()
+const LOOK_QUAT = new THREE.Quaternion()
+const LOOK_PARENT = new THREE.Quaternion()
+const LOOK_HEAD = new THREE.Vector3()
+
+/**
+ * L'éclaté à l'instant t. `entry.split` va de 0 — l'outil d'un seul tenant —
+ * à 1, la tête seule en gros plan, le fût parti derrière elle.
+ */
+function applySplit(d) {
+  if (!d.headPivot) return
+  const e = d.cfg.eclate
+  const t = d.split
+
+  // La tête grossit sur place, autour de sa pointe, et tourne un peu plus
+  // vite que le reste : c'est ce décalage de régime qui dit qu'elle s'est
+  // détachée. Fermée, elle reprend le régime du spinner à l'identique.
+  d.headPivot.scale.setScalar(lerp(1, e.echelle, t))
+  d.headPivot.rotation.y = d.spinner.rotation.y + d.headSpin
+
+  // Le fût recule le long de l'axe, donc — la visée venue avec l'éclaté
+  // ayant couché cet axe sur le rayon visuel — droit vers le fond.
+  d.shaftPivot.position.y = -t * e.ecart * d.splitLength
+
+  // ---- La tête regarde le curseur ----
+  //
+  // Le reste de la scène suit le curseur en s'inclinant un peu : c'est une
+  // respiration, et elle s'éteint justement quand on se met à regarder une
+  // pièce de près. Ici c'est l'inverse — la tête est seule à l'écran, face à
+  // nous, et c'est elle qu'on manipule du regard.
+  //
+  // Le point visé est l'œil, décalé de ce que le curseur a parcouru : au
+  // centre la tête pointe droit sur l'utilisateur, et elle s'en écarte du
+  // côté où va le curseur. `suivi` est le bras de levier de ce décalage, en
+  // demi-largeurs de cadre.
+  //
+  // La visée est portée par un groupe **hors du spinner** : posée à
+  // l'intérieur, elle aurait tourné avec l'outil, et la tête aurait décrit un
+  // cône au lieu de se tenir inclinée.
+  LOOK_TARGET.set(
+    camera.position.x + current.x * viewWidth * 0.5 * e.suivi,
+    camera.position.y + current.y * viewHeight * 0.5 * e.suivi,
+    camera.position.z,
+  )
+
+  d.headAim.getWorldPosition(LOOK_HEAD)
+  LOOK_RAY.subVectors(LOOK_TARGET, LOOK_HEAD).normalize()
+  LOOK_QUAT.setFromUnitVectors(AIM_UP, LOOK_RAY)
+  // Du monde au repère du pivot : c'est là que vit la rotation du groupe.
+  d.pivot.getWorldQuaternion(LOOK_PARENT)
+  LOOK_QUAT.premultiply(LOOK_PARENT.invert())
+
+  // Fermé, la tête ne vise rien : elle est dans l'axe de son fût. Elle ne
+  // prend la visée qu'en s'ouvrant.
+  d.headAim.quaternion.identity().slerp(LOOK_QUAT, t)
+}
 
 /* ---------- Lasers ----------
 
@@ -807,6 +1123,18 @@ const settings = {
   edgePower: 2.0,
   edgeWidth: 5,
   edgeColor: '#f0c23a',
+  // Grain du fût — l'acier brut de forge, par opposition au carbure
+  // rectifié de la plaquette. Voir GRAIN_GLSL.
+  grain: 0.35,
+  grainBump: 0.35,
+  // Finesse, en cellules de bruit par longueur d'outil — et non plus par
+  // unité de maillage, qui n'est pas la même d'un fichier à l'autre. Relevé
+  // à l'écran : plus bas, le bruit ne fait plus un grain mais des plaques, et
+  // l'acier a l'air sali plutôt que brut.
+  grainScale: 1100,
+  // L'inégalité de réflectance reste discrète. Poussée, elle se lit comme de
+  // la crasse sur une pièce chromée, pas comme du métal.
+  grainTint: 0.05,
 
   // Les trois forets, chacun indépendant de l'autre. x et y sont des écarts
   // au groupe, en % du viewport ; scale un facteur sur l'échelle du groupe ;
@@ -893,6 +1221,48 @@ const settings = {
       // z = −9, la pointe à z = −3.
       vue: { x: 57, y: 52.1, z: -6, scale: 2.6, pitch: 0.441, roll: 0.919 },
       vueStacked: { x: 50, y: 58, z: -6, scale: 1.7, pitch: 0.441, roll: 0.919 },
+      // L'éclaté, dernier temps de la section — et de la page. Le foret
+      // arrive de biais, puis sa tête se détache, se retourne vers l'œil et
+      // grossit : on finit sur la plaquette elle-même, qui est le sujet.
+      //
+      // `depuis` est aussi la fin de l'arrivée : les deux temps se suivent
+      // dans la même course de défilement, sans station intermédiaire — la
+      // section 4 est la dernière, il n'y a plus de chapitre à lui donner.
+      // Le reste de la course lui sert donc de second temps.
+      eclate: {
+        // L'ouverture prend un peu moins de la moitié de la course du
+        // chapitre. Sur une fenêtre plus courte elle était juste : elle
+        // tenait dans le défilement, mais on la voyait s'ouvrir d'un coup au
+        // lieu de s'ouvrir.
+        depuis: 0.52,
+        // Écart du fût, en longueurs de foret. Il ne s'agit pas de l'envoyer
+        // au loin : il lui suffit de dégager la tête, et de rester assez près
+        // pour qu'on lise les deux pièces d'un même outil. Plus loin, relevé
+        // à l'écran, il se réduisait à une vis posée dans le coin.
+        ecart: 0.33,
+        echelle: 1.35,
+        // Part de visée : 1 alignerait l'axe pile sur le rayon visuel, et le
+        // fût disparaîtrait **exactement** derrière la tête — l'éclaté ne se
+        // lirait plus, on verrait une tête seule. Un peu en deçà, l'outil
+        // reste pointé sur nous mais de trois quarts : le fût s'échappe sur
+        // le côté, et c'est l'écart entre les deux pièces qu'on voit.
+        visee: 0.82,
+        // La place de la pointe une fois la tête ouverte. Elle descend et
+        // passe à droite : la tête s'étalant vers l'arrière de l'outil, elle
+        // débordait du cadre par le haut si la pointe restait où l'arrivée
+        // l'avait posée.
+        cadre: { x: 60, y: 66 },
+        // Bras de levier du suivi du curseur, en demi-largeurs de cadre :
+        // c'est de combien le point visé s'écarte de l'œil quand le curseur
+        // va au bord. À 0 la tête pointe droit sur l'utilisateur et ne bouge
+        // plus.
+        suivi: 0.5,
+        // Tours par seconde que la tête prend **en plus** du spinner, à
+        // pleine ouverture.
+        tours: 0.06,
+        // Ce qu'il reste du régime de l'outil une fois la tête ouverte.
+        frein: 0.25,
+      },
     },
   },
 
@@ -1095,7 +1465,6 @@ gGroup.add(settings, 'decorFadeTo', 0.05, 1, 0.01).name('décor : fin extinction
 // L'écran d'arrivée. Les curseurs ne montrent leur effet qu'une fois la
 // course de défilement engagée — à l'arrêt, le foret est encore dans sa pose.
 const gTop = gui.addFolder('Transition — stations')
-gTop.close()
 gTop.add(settings, 'topFrom', 0, 1, 0.01).name('début (0..1)')
 gTop.add(settings, 'topTo', 0, 1, 0.01).name('fin (0..1)')
 
@@ -1111,7 +1480,6 @@ for (const [path, label] of Object.entries(STATION_LABELS)) {
   const [layout, step] = path.split('.')
   const st = settings.stations[layout][step]
   const gS = gTop.addFolder(label)
-  gS.close()
   gS.add(st, 'x', -50, 150, 0.1).name('pointe X (%)')
   gS.add(st, 'y', -50, 150, 0.1).name('pointe Y (%)')
   gS.add(st, 'z', -6, 5, 0.01).name('profondeur du pivot')
@@ -1125,7 +1493,6 @@ for (const [path, label] of Object.entries(STATION_LABELS)) {
 for (const layout of ['large', 'empile']) {
   const st = settings.stations[layout]
   const gX = gTop.addFolder(`entrées / sorties (${layout})`)
-  gX.close()
   gX.add(st, 'sortieX', -200, 50, 1).name('sortie du premier (%)')
   gX.add(st, 'entreeX', 50, 250, 1).name('entrée du second (%)')
 }
@@ -1157,15 +1524,29 @@ gSteel.add(settings, 'edgePower', 0.5, 8, 0.1).name('taillants (incidence)')
   .onChange((v) => (cavityUniforms.uEdgePower.value = v))
 gSteel.addColor(settings, 'edgeColor').name('taillants (teinte)')
   .onChange((v) => cavityUniforms.uEdgeColor.value.set(v))
+// Le grain du brut de forge. Il ne touche que les fûts : la plaquette est
+// rectifiée, et le curseur n'a pas prise dessus.
+gSteel.add(settings, 'grain', 0, 1, 0.01).name('grain du fût (rugosité)')
+  .onChange((v) => (grainUniforms.uGrain.value = v))
+gSteel.add(settings, 'grainBump', 0, 2, 0.01).name('grain du fût (piqué)')
+  .onChange((v) => (grainUniforms.uGrainBump.value = v))
+gSteel.add(settings, 'grainScale', 100, 3000, 10).name('grain du fût (finesse)')
+  .onChange((v) => (grainUniforms.uGrainScale.value = v))
+gSteel.add(settings, 'grainTint', 0, 0.6, 0.01).name('grain du fût (inégalité)')
+  .onChange((v) => (grainUniforms.uGrainTint.value = v))
 
 // Un dossier par foret : position, pose, échelle, vitesse et amplitude de
 // rapprochement sont propres à chacun. Rien n'est partagé que ce qui est
 // au-dessus.
-const DRILL_LABELS = { avant: 'Foret avant', fond1: 'Foret de fond 1', fond2: 'Foret de fond 2' }
+const DRILL_LABELS = {
+  avant: 'Foret avant',
+  fond1: 'Foret de fond 1',
+  fond2: 'Foret de fond 2',
+  carbure: 'Foret plaquette carbure',
+}
 
 for (const d of drills) {
   const g = gui.addFolder(DRILL_LABELS[d.key] ?? d.key)
-  if (!d.primary) g.close()
 
   g.add(d.cfg, 'visible').name('visible')
     .onChange((v) => (d.pivot.visible = settings.drillVisible && v))
@@ -1204,7 +1585,6 @@ for (const d of drills) {
   for (const [field, label] of [['vue', 'vue de face (large)'], ['vueStacked', 'vue de face (empilé)']]) {
     const v = d.cfg[field]
     const gv = g.addFolder(label)
-    gv.close()
     gv.add(v, 'x', -50, 200, 0.1).name('pointe X (%)')
     gv.add(v, 'y', -50, 150, 0.1).name('pointe Y (%)')
     gv.add(v, 'z', -14, 5, 0.01).name('profondeur du pivot')
@@ -1219,13 +1599,25 @@ for (const d of drills) {
     const e = d.cfg[field]
     if (!e) continue
     const ge = g.addFolder(label)
-    ge.close()
     ge.add(e, 'x', -100, 300, 0.5).name('pointe X (%)')
     ge.add(e, 'y', -100, 300, 0.5).name('pointe Y (%)')
   }
 
+  // L'éclaté, quand le foret en joue un.
+  if (d.cfg.eclate) {
+    const ge = g.addFolder('éclaté (tête / fût)')
+    ge.add(d.cfg.eclate, 'depuis', 0.2, 0.95, 0.01).name('départ (part de la section)')
+    ge.add(d.cfg.eclate, 'ecart', 0, 2, 0.01).name('recul du fût (longueurs)')
+    ge.add(d.cfg.eclate, 'echelle', 1, 12, 0.1).name('grossissement de la tête')
+    ge.add(d.cfg.eclate, 'visee', 0, 1, 0.01).name('visée (pointe vers l’œil)')
+    ge.add(d.cfg.eclate.cadre, 'x', -50, 200, 0.5).name('pointe X ouverte (%)')
+    ge.add(d.cfg.eclate.cadre, 'y', -50, 150, 0.5).name('pointe Y ouverte (%)')
+    ge.add(d.cfg.eclate, 'tours', 0, 2, 0.01).name('tours/s en plus (tête)')
+    ge.add(d.cfg.eclate, 'frein', 0, 1, 0.01).name('régime restant (ouvert)')
+    ge.add(d.cfg.eclate, 'suivi', 0, 2, 0.01).name('suivi du curseur (tête)')
+  }
+
   const gs = g.addFolder('pose empilée (< 900px)')
-  gs.close()
   gs.add(d.cfg.stacked, 'x', -50, 150, 0.5).name('position X (%)')
   gs.add(d.cfg.stacked, 'y', -50, 150, 0.5).name('position Y (%)')
   gs.add(d.cfg.stacked, 'scale', 0.05, 4, 0.01).name('échelle relative')
@@ -1248,7 +1640,6 @@ gLaser.addColor(settings, 'laserGlow').name('halo')
 gLaser.add(settings, 'laserSweep', 0, 1.5, 0.01).name('étirement / souris')
 settings.laserPoses.forEach((pose, k) => {
   const g = gLaser.addFolder(k === 0 ? 'pose — héros' : `pose — section ${k + 1}`)
-  g.close()
   g.add(pose, 'x', -3, 3, 0.01).name('glissement X')
   g.add(pose, 'y', -3, 3, 0.01).name('glissement Y')
   g.add(pose, 'flip', 0, 1, 1).name('diagonale retournée')
@@ -1643,8 +2034,14 @@ function placeDrill() {
       // celui de la plaquette monte du coin. Une seule interpolation, et la
       // trajectoire est simplement la droite qui joint les deux points.
       const ent = entreeOf(d)
-      tipX = lerp(lerp(ent.x, vue.x, d.pass), st.sortieX, d.leave)
-      tipY = lerp(ent.y, vue.y, d.pass)
+      // L'éclaté recadre : la tête grossit autour de sa pointe, donc elle
+      // s'étale vers l'arrière de l'outil et déborde du cadre si la pointe
+      // reste là où l'arrivée l'avait posée. `cadre` est la place de cette
+      // pointe une fois la tête ouverte — relevée à l'œil, comme les autres
+      // stations.
+      const cad = d.cfg.eclate?.cadre
+      tipX = lerp(lerp(lerp(ent.x, vue.x, d.pass), cad ? cad.x : vue.x, d.split), st.sortieX, d.leave)
+      tipY = lerp(lerp(ent.y, vue.y, d.pass), cad ? cad.y : vue.y, d.split)
       pivotZ = vue.z
       blend = d.axial
     }
@@ -1701,7 +2098,12 @@ function placeDrill() {
     // d'arrivée n'est pas alignée sur le rayon, et la visée l'y ramènerait.
     // Il entre alors par un coin, hors cadre — c'est sa trajectoire qui tient
     // l'emprise écran, là où les autres comptent sur l'alignement.
-    const aim = d.cfg.aim === false ? 0 : d.hero ? d.leave : d.axial
+    // `aim: false` ne vaut que pour l'arrivée de biais. L'éclaté, lui, a
+    // justement besoin de la visée : c'est elle qui couche l'axe de l'outil
+    // sur le rayon visuel, et c'est ce qui donne à la fois la tête pointée
+    // vers l'utilisateur et un fût qui recule droit vers le fond — sur le
+    // même mouvement, puisque les deux suivent le même axe.
+    const aim = d.cfg.aim === false ? d.split * (d.cfg.eclate?.visee ?? 1) : d.hero ? d.leave : d.axial
     if (aim > 0) {
       AIM_RAY.subVectors(TIP_POS, camera.position).normalize()
       AIM_PIVOT.copy(TIP_POS).addScaledVector(AIM_RAY, drillHalfLength(d))
@@ -1728,6 +2130,12 @@ resize()
 // Une passe de synchro : chaque contrôleur pousse sa valeur par défaut dans la
 // scène, pour que `settings` soit vraiment l'unique source de vérité.
 gui.controllersRecursive().forEach((c) => c._onChange && c._callOnChange())
+
+// Tout replié, et d'un seul endroit. Le panneau a grossi dossier après
+// dossier, chacun décidant pour lui-même s'il s'ouvrait ou non : à l'arrivée
+// il fallait dérouler pour voir ce qu'il contenait. Une règle, une ligne —
+// on ouvre ce sur quoi on travaille.
+gui.foldersRecursive().forEach((f) => f.close())
 
 /* ---------- Révélation ----------
 
@@ -2214,16 +2622,47 @@ function tick(now) {
     // décélération pure — le foret part aussitôt, et ne fait plus que
     // ralentir jusqu'à se poser. C'est la différence entre arriver et se
     // poser, et elle ne s'entend que sur un gros plan qui descend.
+    //
+    // Un foret qui joue ensuite son éclaté finit de se poser plus tôt : les
+    // deux temps se partagent la course du chapitre, et le second ne peut
+    // pas commencer sur un outil encore en vol.
+    const posed = d.cfg.eclate ? d.cfg.eclate.depuis : 1
     d.pass = d.hero
       ? 0
       : d.cfg.settle
-        ? easeOut(clamp01((arrive - 0.28) / 0.72))
+        ? easeOut(clamp01((arrive - 0.28) / Math.max(posed - 0.28, 1e-3)))
         : phase(arrive, 0.35, 1)
     d.leave = phase(depart, 0, 0.5)
     applyDrillScale(d)
 
-    d.spin += settings.spinSpeed * d.cfg.spin * boost * frameDt
+    // L'éclaté occupe tout ce qui reste de la course une fois le foret posé.
+    //
+    // Adouci aux deux bouts, et non en décélération pure comme l'arrivée.
+    // Les deux temps ne font pas le même travail : l'arrivée est une chute
+    // qu'on rattrape, l'éclaté une pièce qu'on ouvre. Démarrée à pleine
+    // vitesse, l'ouverture claquait sur un outil qui venait tout juste de
+    // s'immobiliser — deux gestes vifs à la suite, sans respiration entre
+    // les deux. Elle part maintenant de rien, et se pose de même.
+    d.split = d.cfg.eclate
+      ? easeInOut(clamp01((arrive - posed) / Math.max(1 - posed, 1e-3)))
+      : 0
+
+    // Le régime de l'outil retombe à mesure que la tête s'ouvre : on passe
+    // d'un foret qui fraise à une pièce qu'on examine, et une pièce qu'on
+    // examine ne file pas sous l'œil. Le freinage porte sur la **vitesse**,
+    // pas sur l'angle : la rotation ne recule jamais, elle ralentit.
+    const brake = d.cfg.eclate ? lerp(1, d.cfg.eclate.frein, d.split) : 1
+    d.spin += settings.spinSpeed * d.cfg.spin * brake * boost * frameDt
     d.spinner.rotation.y = d.cfg.yaw + d.spin
+
+    if (d.cfg.eclate) {
+      // Le supplément de la tête, intégré comme le reste : il s'ajoute à la
+      // rotation du spinner, qu'il ne remplace pas. C'est ce décalage de
+      // régime, et non sa vitesse propre, qui dit que la tête s'est
+      // détachée — il suffit donc qu'il soit lisible, pas qu'il soit rapide.
+      d.headSpin += Math.PI * 2 * d.cfg.eclate.tours * d.split * boost * frameDt
+      applySplit(d)
+    }
 
     // Le foret du héros joue la bascule ; les autres s'éteignent sur place,
     // dans la pose exacte où le visuel d'accueil les avait posés.
