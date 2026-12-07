@@ -311,10 +311,10 @@ const cavityUniforms = {
 // Le grain du fût. Mêmes règles : partagés, pour que les curseurs agissent
 // d'un bloc sur les trois forets.
 const grainUniforms = {
-  uGrain: { value: 0.35 },
-  uGrainBump: { value: 0.35 },
-  uGrainScale: { value: 1100 },
-  uGrainTint: { value: 0.05 },
+  uGrain: { value: 0 },
+  uGrainBump: { value: 1.15 },
+  uGrainScale: { value: 1740 },
+  uGrainTint: { value: 0.43 },
 }
 
 /**
@@ -509,7 +509,7 @@ function applyCavity(material, grain = false, unit = 1) {
 const steel = {
   color: 0x8d9298,
   metalness: 0.96,
-  roughness: 0.16,
+  roughness: 0.27,
   envMapIntensity: 2.55,
   iridescence: 0.17,
   iridescenceIOR: 1.8,
@@ -529,11 +529,24 @@ const steel = {
 // l'échelle : c'est la perspective qui le grossit, et c'est ce qui ne laisse
 // voir que sa tête. Les deux autres, plus en retrait, passent donc derrière.
 
-// Quatre chapitres : le héros, puis une section par foret. Le quatrième est
-// la plaquette carbure — le 6 taillants sort par la gauche, les faisceaux
-// reviennent au centre, et une seconde instance du 4 taillants entre par le
-// coin bas-droite.
-const CHAPTERS = 4
+// Cinq chapitres, mais quatre fiches : le héros, une section par foret, puis
+// un dernier temps qui n'amène pas de texte — il en enlève.
+//
+// Le quatrième est la plaquette carbure : le 6 taillants sort par la gauche,
+// les faisceaux reviennent au centre, et une seconde instance du 4 taillants
+// entre par le coin bas-droite, où sa tête se détache du fût.
+//
+// Le cinquième ne présente rien de neuf, il recadre : la fiche s'en va, le
+// fût quitte l'écran par la droite, la tête vient au centre, et c'est là
+// seulement que les annotations se posent dessus. Deux gestes qui tenaient
+// dans le même chapitre — on ouvrait la pièce et on la légendait du même
+// mouvement —, et aucun des deux n'avait la place de se lire.
+const CHAPTERS = 5
+
+// Combien d'entre eux portent une fiche produit. Les deux nombres étaient
+// confondus tant qu'ils étaient égaux ; le dernier chapitre les sépare, et
+// sans ça le relais des fiches en cherchait une cinquième.
+const SPEC_SECTIONS = 4
 
 const drills = []
 const drillMaterials = [] // tous forets confondus : le GUI règle l'acier d'un bloc
@@ -608,7 +621,7 @@ function createDrill(key) {
     poseRoll: 0, posePitch: 0,
     // L'éclaté : avancement, et l'angle propre de la tête — qui s'intègre
     // image par image comme `spin`, la tête tournant plus vite que le fût.
-    split: 0, headSpin: 0,
+    split: 0, headSpin: 0, details: 0, final: 0,
   }
   drills.push(entry)
 
@@ -801,12 +814,46 @@ function rigSplit(entry, parts, length) {
   // échelle propres — les reprendre à la main serait les recalculer pour rien.
   headPivot.attach(tete.mesh)
 
+  // Le fût sort du spinner lui aussi, et pour la même raison que la tête :
+  // au dernier chapitre il quitte l'écran par la droite, et « la droite » ne
+  // veut rien dire à l'intérieur d'un groupe qui tourne — l'écart décrirait
+  // un cône. Son groupe de sortie est donc sous le pivot, et la rotation
+  // propre redescend d'un cran, où elle reprend celle du spinner.
+  const shaftAim = new THREE.Group()
+  shaftAim.scale.copy(spinner.scale)
+  pivot.add(shaftAim)
+
   const shaftPivot = new THREE.Group()
-  spinner.add(shaftPivot)
+  shaftPivot.rotation.y = spinner.rotation.y
+  shaftAim.add(shaftPivot)
   for (const m of parts.fut) shaftPivot.attach(m.mesh)
+
+  // L'emprise de la tête dans son propre repère : c'est l'unité dans
+  // laquelle les points d'annotation sont donnés — ±1, ses bords.
+  //
+  // Prise sur les sommets, et non sur l'emprise monde ramenée ici. Le nœud
+  // CAO de la plaquette porte sa propre rotation : l'emprise monde est déjà
+  // une majoration, et la rebasculer dans le repère de la tête la majore une
+  // seconde fois. Mesuré, ±1 tombait à 520 px du centre pour une pièce qui en
+  // fait 205 — les points donnés en coordonnées normalisées atterrissaient
+  // deux fois trop loin, hors de la pièce.
+  headPivot.updateWorldMatrix(true, true)
+  tete.mesh.updateWorldMatrix(true, false)
+  SPLIT_MAT.copy(headPivot.matrixWorld).invert().multiply(tete.mesh.matrixWorld)
+
+  const pos = tete.mesh.geometry.getAttribute('position')
+  SPLIT_BOX.makeEmpty()
+  for (let i = 0; i < pos.count; i++) {
+    SPLIT_BOX.expandByPoint(SPLIT_POS.fromBufferAttribute(pos, i).applyMatrix4(SPLIT_MAT))
+  }
+  entry.headBox = {
+    centre: SPLIT_BOX.getCenter(new THREE.Vector3()),
+    demi: SPLIT_BOX.getSize(new THREE.Vector3()).multiplyScalar(0.5),
+  }
 
   entry.headAim = headAim
   entry.headPivot = headPivot
+  entry.shaftAim = shaftAim
   entry.shaftPivot = shaftPivot
   // La longueur de l'outil dans ce repère : l'écart du fût s'exprime en
   // longueurs de foret, pas en unités de modèle, pour rester lisible dans le
@@ -815,6 +862,8 @@ function rigSplit(entry, parts, length) {
   applySplit(entry)
 }
 
+const SHAFT_DIR = new THREE.Vector3()
+const SHAFT_QUAT = new THREE.Quaternion()
 const LOOK_TARGET = new THREE.Vector3()
 const LOOK_RAY = new THREE.Vector3()
 const LOOK_QUAT = new THREE.Quaternion()
@@ -834,11 +883,37 @@ function applySplit(d) {
   // vite que le reste : c'est ce décalage de régime qui dit qu'elle s'est
   // détachée. Fermée, elle reprend le régime du spinner à l'identique.
   d.headPivot.scale.setScalar(lerp(1, e.echelle, t))
-  d.headPivot.rotation.y = d.spinner.rotation.y + d.headSpin
+  d.shaftPivot.rotation.y = d.spinner.rotation.y
 
-  // Le fût recule le long de l'axe, donc — la visée venue avec l'éclaté
-  // ayant couché cet axe sur le rayon visuel — droit vers le fond.
-  d.shaftPivot.position.y = -t * e.ecart * d.splitLength
+  // La tête s'arrête sur un angle **choisi**, pas sur celui où le
+  // ralentissement l'a laissée.
+  //
+  // Sans ça la pose finale dépendait de la vitesse à laquelle on avait
+  // scrollé : les cinq points atterrissaient chaque fois ailleurs, et aucune
+  // disposition d'étiquettes ne pouvait éviter les croisements. Un plan
+  // d'annotation se compose, il ne se tire pas au sort. Par le plus court
+  // chemin, donc sans retour en arrière visible.
+  d.headPivot.rotation.y = lerpAngle(
+    d.spinner.rotation.y + d.headSpin,
+    e.arret,
+    d.final,
+  )
+
+  // Le fût recule le long de l'axe — la visée venue avec l'éclaté ayant
+  // couché cet axe sur le rayon visuel, c'est droit vers le fond. L'écart
+  // est en longueurs d'outil, et dans le repère du pivot l'outil mesure 1 :
+  // il s'écrit donc tel quel.
+  d.shaftAim.position.set(0, -t * e.ecart, 0)
+
+  // Puis, au dernier chapitre, il s'en va par la droite de l'écran. La
+  // direction est prise dans le monde et ramenée dans le repère du pivot :
+  // celui-ci porte la pose de l'outil, et « à droite » n'y est pas une
+  // direction d'axe.
+  if (d.final > 0) {
+    d.pivot.getWorldQuaternion(SHAFT_QUAT)
+    SHAFT_DIR.set(1, 0, 0).applyQuaternion(SHAFT_QUAT.invert())
+    d.shaftAim.position.addScaledVector(SHAFT_DIR, d.final * e.sortie)
+  }
 
   // ---- La tête regarde le curseur ----
   //
@@ -900,7 +975,7 @@ const LASER_Z = 0.6
 const LASER_ORDER = -0.5
 
 // La pose de repos des faisceaux, quand aucune transition n'est engagée.
-const LASER_REST = { x: 0, y: 0, flip: 0 }
+const LASER_REST = { x: 0, y: 0, flip: 0, rot: 0 }
 
 // Extrémités reprises du SVG de la maquette, ramenées en coordonnées
 // normalisées (-1..1) dans le cadre du héros — c'est ce cadre, et non la
@@ -1036,13 +1111,28 @@ function readFrameRect() {
 function layoutLasers(sweep = 0, pose = LASER_REST) {
   if (!frameRect) return
 
-  const { x: dx, y: dy, flip } = pose
+  const { x: dx, y: dy, flip, rot = 0 } = pose
+
+  // Le pivot de la rotation : le centre du cadre, décalé comme les faisceaux
+  // — c'est la paire entière qui tourne, d'un bloc, sans se déformer.
+  //
+  // La rotation se fait ici et pas dans les coordonnées du cadre : celles-ci
+  // ne sont pas isotropes — une unité en x vaut 699 px de la maquette, une
+  // unité en y seulement 319 —, et un angle n'y voudrait rien dire.
+  const pivot = frameToWorld(dx, dy, frameRect, LASER_Z)
+  const cos = Math.cos(rot)
+  const sin = Math.sin(rot)
+  const turn = (p) => {
+    const ux = p.x - pivot.x
+    const uy = p.y - pivot.y
+    return p.set(pivot.x + ux * cos - uy * sin, pivot.y + ux * sin + uy * cos)
+  }
 
   LASER_LINES.forEach((line, i) => {
     const ay = lerp(line.a[1], -line.a[1], flip)
     const by = lerp(line.b[1], -line.b[1], flip)
-    const a = frameToWorld(line.a[0] - sweep + dx, ay + dy, frameRect, LASER_Z)
-    const b = frameToWorld(line.b[0] + dx, by + dy, frameRect, LASER_Z) // ancre
+    const a = turn(frameToWorld(line.a[0] - sweep + dx, ay + dy, frameRect, LASER_Z))
+    const b = turn(frameToWorld(line.b[0] + dx, by + dy, frameRect, LASER_Z)) // ancre
 
     const dir = b.clone().sub(a)
     const len = dir.length() * (1 + LASER_OVERSHOOT * 2)
@@ -1125,16 +1215,28 @@ const settings = {
   edgeColor: '#f0c23a',
   // Grain du fût — l'acier brut de forge, par opposition au carbure
   // rectifié de la plaquette. Voir GRAIN_GLSL.
-  grain: 0.35,
-  grainBump: 0.35,
+  //
+  // Préfixés `drill`, comme les autres réglages de l'acier : `grain` tout
+  // court appartient déjà au béton, quelques lignes plus haut. Les deux
+  // entrées se sont écrasées l'une l'autre le temps d'une version — même
+  // clé, donc même valeur —, et les deux curseurs bougeaient ensemble : le
+  // grain du fût ramené à zéro emportait celui du mur avec lui.
+  //
+  // La rugosité est à zéro, et c'est un choix : sur un métal elle étale le
+  // reflet, et un fût piqué mais encore brillant se lit mieux qu'un fût
+  // dépoli — qui tourne vite à la pièce poussiéreuse. Tout le grain vient
+  // donc du relief et de l'inégalité de réflectance ci-dessous.
+  drillGrain: 0,
+  drillGrainBump: 1.15,
   // Finesse, en cellules de bruit par longueur d'outil — et non plus par
   // unité de maillage, qui n'est pas la même d'un fichier à l'autre. Relevé
   // à l'écran : plus bas, le bruit ne fait plus un grain mais des plaques, et
   // l'acier a l'air sali plutôt que brut.
-  grainScale: 1100,
-  // L'inégalité de réflectance reste discrète. Poussée, elle se lit comme de
-  // la crasse sur une pièce chromée, pas comme du métal.
-  grainTint: 0.05,
+  drillGrainScale: 1740,
+  // L'inégalité de réflectance, qui porte ici l'essentiel de la matière
+  // puisque la rugosité ne bouge plus : un acier de forge n'a pas la même
+  // pureté d'un point à l'autre.
+  drillGrainTint: 0.43,
 
   // Les trois forets, chacun indépendant de l'autre. x et y sont des écarts
   // au groupe, en % du viewport ; scale un facteur sur l'échelle du groupe ;
@@ -1257,6 +1359,20 @@ const settings = {
         // va au bord. À 0 la tête pointe droit sur l'utilisateur et ne bouge
         // plus.
         suivi: 0.5,
+        // ---- Le dernier temps : la pièce seule ----
+        //
+        // La place de la pointe et l'échelle une fois la fiche partie et le
+        // fût sorti. Mêmes mesures que `vue` et `cadre`, mêmes unités.
+        plein: { x: 50.7, y: 72, z: -6, scale: 2.25 },
+        // De combien le fût s'en va vers la droite de l'écran, en longueurs
+        // d'outil. Assez pour qu'il ait entièrement quitté le cadre avant que
+        // les annotations ne paraissent.
+        sortie: 2.6,
+        // L'angle sur lequel la tête se pose pour être légendée : c'est lui
+        // qui fixe où tombent les cinq points, donc la composition entière
+        // des annotations. Relevé en cherchant la pose où les quatre bras
+        // s'écartent le mieux autour du centre.
+        arret: 1.05,
         // Tours par seconde que la tête prend **en plus** du spinner, à
         // pleine ouverture.
         tours: 0.06,
@@ -1350,10 +1466,94 @@ const settings = {
     // Celle-ci les ramène au centre du cadre : les deux faisceaux, qui se
     // resserrent vers le haut, y dessinent un triangle.
     { x: -0.95, y: -0.1, flip: 0 },
-    // Plaquette carbure : le texte passe à gauche, le foret arrive par le
-    // coin bas-droite, et les faisceaux montent entre les deux. Le décalage
-    // amène le milieu de la paire pile au centre du cadre.
-    { x: -0.77, y: -0.11, flip: 0 },
+    // Plaquette carbure : la paire se redresse et descend entre la fiche et
+    // la pièce, resserrée en haut, ouverte en bas.
+    //
+    // Le décalage seul n'y suffisait pas. Les deux droites de la maquette
+    // tombent à 44° et 34° de la verticale ; la référence les veut à 21° et
+    // 8°. C'est un quart de tour de trop — d'où `rot`. Ajusté sur les quatre
+    // points relevés (haut et bas de chaque faisceau), la paire tombe à 8 px
+    // près de la référence, et son resserrement — 66 px en haut contre 258
+    // en bas — était déjà le bon.
+    { x: -0.63, y: -0.6, rot: 0.428, flip: 0 },
+    // Dernier temps : la pièce prend le centre, les faisceaux lui cèdent la
+    // place et se retirent dans le coin haut-gauche — là où la maquette des
+    // détails les montre, en deux courtes diagonales.
+    //
+    // La rotation revient à zéro : à 45°, les droites de la maquette sont
+    // justement celles de cette référence-là, et c'est le redressement de la
+    // section précédente qu'il faut défaire. Le mouvement se joue pendant que
+    // le cadre se recompose — la fiche part, le fût sort, la pièce vient au
+    // centre —, donc il passe avec le reste au lieu de se voir seul.
+    { x: -1.983, y: 0, rot: 0, flip: 0 },
+  ],
+
+  // ---- Les détails de la tête ----
+  //
+  // Le dernier temps de la quatrième section. La pièce est ouverte, elle
+  // s'immobilise, et les annotations viennent s'y poser.
+  //
+  // Deux repères par point, et ils ne parlent pas de la même chose :
+  //
+  // — `point` est sur la **pièce**, en demi-emprises de la tête : (0, 0, 0)
+  //   son centre, ±1 ses bords, +y vers la pointe. Il suit donc la tête quand
+  //   elle grossit et quand elle se penche vers le curseur — un point posé
+  //   sur un taillant y reste ;
+  // — `label` est dans le **cadre**, en unités du repère de référence
+  //   (1512 × 800), comme les fiches. Le texte ne bouge pas avec la pièce :
+  //   il se lit, donc il tient en place.
+  //
+  // `cote` dit par quel coin le filet quitte l'étiquette, et de quel côté
+  // celle-ci s'aligne. À droite le texte est ferré à gauche et posé par son
+  // coin gauche ; à gauche, l'inverse. Une seule paire de coordonnées décrit
+  // ainsi les deux cas.
+  // Part du **dernier** chapitre après laquelle les annotations arrivent. Le
+  // reste de sa course sert au recadrage, qui doit être fini : on ne légende
+  // pas une pièce encore en mouvement.
+  detailsFrom: 0.6,
+  // L'ordre compte, et c'est le seul moyen d'éviter que les filets se
+  // croisent : si les étiquettes font le tour du cadre dans le même ordre que
+  // leurs points font le tour de la pièce, deux filets ne peuvent pas se
+  // rencontrer. Relevés à l'arrêt choisi, les cinq points tournent dans cet
+  // ordre — taillant au nord-nord-ouest, dégagement à l'est, usure au
+  // sud-sud-est, stabilisateurs au sud-ouest, et la pointe de centrage, qui
+  // est au milieu de la pièce, prend la seule ouverture qui reste, à l'ouest.
+  hotspots: [
+    {
+      titre: 'Pointe de centrage',
+      texte: 'Proéminente pour un amorçage facile du trou sans risque de dérapage et sans surchauffe.',
+      point: { x: 0.085, y: 0.903, z: -0.035 },
+      label: { x: 520, y: 270, w: 260 },
+      cote: 'gauche',
+    },
+    {
+      titre: 'Taillant en forme de S',
+      texte: 'Permettant de couper efficacement les fers à béton au lieu de ripper ou de bloquer.',
+      point: { x: 0.576, y: 0.416, z: -0.585 },
+      label: { x: 560, y: 70, w: 260 },
+      cote: 'gauche',
+    },
+    {
+      titre: '3 stabilisateurs latéraux',
+      texte: 'Avec un positionnement à 120° assurant un forage stable et une restitution parfaite de la puissance du perforateur.',
+      point: { x: -0.692, y: 0.364, z: -0.364 },
+      label: { x: 520, y: 505, w: 260 },
+      cote: 'gauche',
+    },
+    {
+      titre: 'Zone de dégagement',
+      texte: 'Importante entre la tête et le corps pour assurer une évacuation rapide de la poussière.',
+      point: { x: 0.218, y: 0.189, z: 0.57 },
+      label: { x: 1010, y: 300, w: 270 },
+      cote: 'droite',
+    },
+    {
+      titre: 'Indicateur d’usure',
+      texte: 'Garantissant un trou parfaitement rond et calibré pour une résistance optimale de l’ancrage.',
+      point: { x: -0.528, y: 0.464, z: 0.578 },
+      label: { x: 1010, y: 550, w: 270 },
+      cote: 'droite',
+    },
   ],
 }
 
@@ -1362,6 +1562,173 @@ createDrill('avant')
 createDrill('fond1')
 createDrill('fond2')
 createDrill('carbure')
+
+/* ---------- Les détails de la tête ----------
+
+   Cinq annotations posées sur la plaquette, au dernier temps de la section.
+
+   Deux couches, et le partage n'est pas décoratif : le texte est en HTML,
+   posé dans le repère de référence par `--u` comme les fiches ; les pastilles
+   et les filets sont en SVG, en pixels d'écran, parce qu'eux seuls suivent un
+   point de la scène 3D et sont réécrits à chaque image. Tout mettre en SVG
+   reviendrait à refaire la typographie soixante fois par seconde ; tout
+   mettre en HTML demanderait un filet en pointillé entre deux points
+   quelconques, ce que le CSS ne sait pas tracer.
+
+   L'étiquette, elle, ne bouge jamais : seul le filet s'allonge. C'est ce qui
+   permet de lire pendant que la pièce respire sous le curseur.             */
+
+const DETAILS_NS = 'http://www.w3.org/2000/svg'
+
+// L'écart entre le bord du texte et sa pastille, en unités du repère. De quoi
+// que le filet ne vienne pas toucher la dernière lettre.
+const DETAIL_MARGE = 14
+
+// Réutilisé à chaque mesure : il ne sert qu'à lire les boîtes de ligne.
+const DETAIL_RANGE = document.createRange()
+
+const detailsRoot = document.createElement('div')
+detailsRoot.className = 'details'
+detailsRoot.setAttribute('aria-hidden', 'true')
+
+const detailsSvg = document.createElementNS(DETAILS_NS, 'svg')
+detailsSvg.setAttribute('class', 'details__links')
+// Le viewBox est la fenêtre elle-même, au pixel près : pas de mise à
+// l'échelle à faire, et surtout pas de lettrage le temps d'un redimensionnement.
+detailsSvg.setAttribute('preserveAspectRatio', 'none')
+detailsRoot.append(detailsSvg)
+
+/** Un point : son étiquette en HTML, son filet et ses deux pastilles en SVG. */
+const hotspots = settings.hotspots.map((cfg) => {
+  const label = document.createElement('figure')
+  label.className = `detail detail--${cfg.cote}`
+
+  const titre = document.createElement('h3')
+  titre.className = 'detail__titre'
+
+  const texte = document.createElement('p')
+  texte.className = 'detail__texte'
+
+  label.append(titre, texte)
+  detailsRoot.append(label)
+
+  const line = document.createElementNS(DETAILS_NS, 'line')
+  line.setAttribute('class', 'details__line')
+
+  const start = document.createElementNS(DETAILS_NS, 'circle')
+  start.setAttribute('class', 'details__dot')
+
+  const end = document.createElementNS(DETAILS_NS, 'circle')
+  end.setAttribute('class', 'details__dot')
+
+  const ring = document.createElementNS(DETAILS_NS, 'circle')
+  ring.setAttribute('class', 'details__ring')
+
+  // Le filet d'abord : les pastilles le recouvrent à ses deux bouts, et le
+  // pointillé ne vient donc pas mordre dessus.
+  detailsSvg.append(line, start, end, ring)
+
+  return { cfg, label, titre, texte, line, start, end, ring, anchor: { x: 0, y: 0 } }
+})
+
+document.body.append(detailsRoot)
+
+// Les filets partent du coin de l'étiquette, donc d'une boîte mesurée. Tant
+// que Poppins n'est pas là, cette boîte est celle de la police de secours :
+// on remesure à son arrivée, sinon les cinq filets gardent toute la session
+// l'écart d'une substitution de police.
+document.fonts?.ready.then(() => layoutDetails())
+
+/**
+ * Ce qui ne dépend que de la mise en page : le texte, la place de
+ * l'étiquette, et le coin d'où part son filet.
+ *
+ * Appelé au redimensionnement et sur changement de réglage, pas par image :
+ * lire la boîte d'un élément force le navigateur à calculer la mise en page,
+ * et le faire soixante fois par seconde pour cinq étiquettes qui ne bougent
+ * pas serait payer très cher une valeur constante.
+ */
+function layoutDetails() {
+  const u = Math.min(window.innerWidth / REF_VIEW.w, window.innerHeight / REF_VIEW.h)
+
+  for (const h of hotspots) {
+    const { cfg } = h
+    h.titre.textContent = cfg.titre
+    h.texte.textContent = cfg.texte
+    h.label.className = `detail detail--${cfg.cote}`
+    h.label.style.setProperty('--x', cfg.label.x)
+    h.label.style.setProperty('--y', cfg.label.y)
+    h.label.style.setProperty('--w', cfg.label.w)
+
+    // L'ancre : le bord de l'étiquette qui est **du côté de la pièce**, à la
+    // hauteur de la première ligne de l'argument.
+    //
+    // En x, le bord près — pas le bord loin. Pris à l'envers, chaque filet
+    // partait du bord extérieur du cadre et traversait toute son étiquette
+    // avant de rejoindre son point : relevé à l'écran, 270 unités de
+    // pointillé sous le texte, sur les cinq. C'est aussi le bord sur lequel
+    // le texte est ferré, donc les cinq départs s'alignent au lieu de suivre
+    // la dentelure des fins de ligne.
+    //
+    // En y, la première ligne de l'argument et non le bas du bloc : le filet
+    // part alors d'en face de ce qu'on lit, pas de sous le paragraphe. La
+    // ligne se mesure sur le texte lui-même — un `Range` rend une boîte par
+    // ligne —, parce que sa hauteur dépend de la police chargée et du
+    // nombre de lignes, que ni le réglage ni la boîte du bloc ne connaissent.
+    const r = h.label.getBoundingClientRect()
+    DETAIL_RANGE.selectNodeContents(h.texte)
+    const ligne = DETAIL_RANGE.getClientRects()[0]
+
+    h.anchor.x = cfg.cote === 'gauche' ? r.right + DETAIL_MARGE * u : r.left - DETAIL_MARGE * u
+    h.anchor.y = ligne ? ligne.top + ligne.height / 2 : r.bottom
+
+    h.start.setAttribute('r', 5 * u)
+    h.end.setAttribute('r', 5 * u)
+    h.ring.setAttribute('r', 15 * u)
+    h.start.setAttribute('cx', h.anchor.x)
+    h.start.setAttribute('cy', h.anchor.y)
+    h.line.setAttribute('x1', h.anchor.x)
+    h.line.setAttribute('y1', h.anchor.y)
+  }
+}
+
+const DETAIL_POINT = new THREE.Vector3()
+
+/**
+ * La seule part qui bouge : le bout du filet, posé sur la pièce.
+ *
+ * Le point est donné en demi-emprises de la tête ; on le ramène dans le
+ * repère de celle-ci, puis à l'écran. Passer par la tête et non par le monde
+ * est ce qui fait qu'il reste sur son taillant quand elle grossit ou se
+ * penche.
+ */
+function placeDetails(d) {
+  if (!d?.headPivot || !d.headBox) return
+
+  const { centre, demi } = d.headBox
+
+  for (const h of hotspots) {
+    const p = h.cfg.point
+    DETAIL_POINT.set(
+      centre.x + demi.x * p.x,
+      centre.y + demi.y * p.y,
+      centre.z + demi.z * p.z,
+    )
+    d.headPivot.localToWorld(DETAIL_POINT).project(camera)
+
+    const sx = (DETAIL_POINT.x * 0.5 + 0.5) * window.innerWidth
+    const sy = (-DETAIL_POINT.y * 0.5 + 0.5) * window.innerHeight
+
+    h.line.setAttribute('x2', sx)
+    h.line.setAttribute('y2', sy)
+    h.end.setAttribute('cx', sx)
+    h.end.setAttribute('cy', sy)
+    h.ring.setAttribute('cx', sx)
+    h.ring.setAttribute('cy', sy)
+  }
+}
+
+
 
 /* ---------- Suivi paresseux du curseur ----------
 
@@ -1526,13 +1893,13 @@ gSteel.addColor(settings, 'edgeColor').name('taillants (teinte)')
   .onChange((v) => cavityUniforms.uEdgeColor.value.set(v))
 // Le grain du brut de forge. Il ne touche que les fûts : la plaquette est
 // rectifiée, et le curseur n'a pas prise dessus.
-gSteel.add(settings, 'grain', 0, 1, 0.01).name('grain du fût (rugosité)')
+gSteel.add(settings, 'drillGrain', 0, 1, 0.01).name('grain du fût (rugosité)')
   .onChange((v) => (grainUniforms.uGrain.value = v))
-gSteel.add(settings, 'grainBump', 0, 2, 0.01).name('grain du fût (piqué)')
+gSteel.add(settings, 'drillGrainBump', 0, 2, 0.01).name('grain du fût (piqué)')
   .onChange((v) => (grainUniforms.uGrainBump.value = v))
-gSteel.add(settings, 'grainScale', 100, 3000, 10).name('grain du fût (finesse)')
+gSteel.add(settings, 'drillGrainScale', 100, 3000, 10).name('grain du fût (finesse)')
   .onChange((v) => (grainUniforms.uGrainScale.value = v))
-gSteel.add(settings, 'grainTint', 0, 0.6, 0.01).name('grain du fût (inégalité)')
+gSteel.add(settings, 'drillGrainTint', 0, 0.6, 0.01).name('grain du fût (inégalité)')
   .onChange((v) => (grainUniforms.uGrainTint.value = v))
 
 // Un dossier par foret : position, pose, échelle, vitesse et amplitude de
@@ -1550,7 +1917,7 @@ for (const d of drills) {
 
   g.add(d.cfg, 'visible').name('visible')
     .onChange((v) => (d.pivot.visible = settings.drillVisible && v))
-  g.add(d.cfg, 'chapter', 1, CHAPTERS, 1).name('section où il paraît')
+  g.add(d.cfg, 'chapter', 1, SPEC_SECTIONS, 1).name('section où il paraît')
   g.add(d.cfg, 'x', -250, 150, 0.5).name('écart X (% viewport)')
   g.add(d.cfg, 'y', -250, 150, 0.5).name('écart Y (% viewport)')
   g.add(d.cfg, 'z', -0.5, 3, 0.01).name('profondeur')
@@ -1615,6 +1982,12 @@ for (const d of drills) {
     ge.add(d.cfg.eclate, 'tours', 0, 2, 0.01).name('tours/s en plus (tête)')
     ge.add(d.cfg.eclate, 'frein', 0, 1, 0.01).name('régime restant (ouvert)')
     ge.add(d.cfg.eclate, 'suivi', 0, 2, 0.01).name('suivi du curseur (tête)')
+    ge.add(d.cfg.eclate, 'sortie', 0, 6, 0.05).name('sortie du fût (longueurs)')
+    ge.add(d.cfg.eclate, 'arret', -Math.PI, Math.PI, 0.01).name('angle d’arrêt (tête)')
+    ge.add(d.cfg.eclate.plein, 'x', -50, 150, 0.1).name('plein cadre — pointe X (%)')
+    ge.add(d.cfg.eclate.plein, 'y', -50, 150, 0.1).name('plein cadre — pointe Y (%)')
+    ge.add(d.cfg.eclate.plein, 'z', -14, 5, 0.01).name('plein cadre — profondeur')
+    ge.add(d.cfg.eclate.plein, 'scale', 0.05, 8, 0.01).name('plein cadre — échelle')
   }
 
   const gs = g.addFolder('pose empilée (< 900px)')
@@ -1625,6 +1998,32 @@ for (const d of drills) {
   gs.add(d.cfg.stacked, 'pitch', -Math.PI, Math.PI, 0.01).name('axe X (bascule)')
   gs.add(d.cfg.stacked, 'roll', -Math.PI, Math.PI, 0.01).name('axe Z (inclinaison)')
 }
+
+/* Les détails de la tête : un dossier par annotation.
+
+   Deux blocs de trois, parce que ce sont deux repères différents — le point
+   est sur la pièce, l'étiquette est dans le cadre. Les mélanger dans une
+   seule liste de six curseurs ferait croire qu'ils se répondent. */
+const gDetails = gui.addFolder('Détails de la tête')
+gDetails.add(settings, 'detailsFrom', 0.1, 0.98, 0.01).name('départ (part du dernier temps)')
+
+hotspots.forEach((h, i) => {
+  const g = gDetails.addFolder(`${i + 1}. ${h.cfg.titre}`)
+
+  g.add(h.cfg, 'titre').name('titre').onChange(layoutDetails)
+  g.add(h.cfg, 'texte').name('texte').onChange(layoutDetails)
+
+  // Sur la pièce : en demi-emprises de la tête, +y vers la pointe.
+  g.add(h.cfg.point, 'x', -1.5, 1.5, 0.01).name('point X (travers)')
+  g.add(h.cfg.point, 'y', -1.5, 1.5, 0.01).name('point Y (vers la pointe)')
+  g.add(h.cfg.point, 'z', -1.5, 1.5, 0.01).name('point Z (profondeur)')
+
+  // Dans le cadre : en unités du repère de référence, 1512 × 800.
+  g.add(h.cfg.label, 'x', 0, 1512, 1).name('étiquette X (repère)').onChange(layoutDetails)
+  g.add(h.cfg.label, 'y', 0, 800, 1).name('étiquette Y (repère)').onChange(layoutDetails)
+  g.add(h.cfg.label, 'w', 120, 500, 1).name('largeur du texte').onChange(layoutDetails)
+  g.add(h.cfg, 'cote', ['gauche', 'droite']).name('côté du filet').onChange(layoutDetails)
+})
 
 const gLaser = gui.addFolder('Lasers')
 gLaser.add(settings, 'laserVisible').name('visibles')
@@ -1640,8 +2039,13 @@ gLaser.addColor(settings, 'laserGlow').name('halo')
 gLaser.add(settings, 'laserSweep', 0, 1.5, 0.01).name('étirement / souris')
 settings.laserPoses.forEach((pose, k) => {
   const g = gLaser.addFolder(k === 0 ? 'pose — héros' : `pose — section ${k + 1}`)
+  // Toutes les poses portent une rotation, même celles qui valent zéro :
+  // sans la clé, le curseur n'aurait rien à régler et l'interpolation la
+  // lirait `undefined` en passant d'une section à l'autre.
+  if (pose.rot === undefined) pose.rot = 0
   g.add(pose, 'x', -3, 3, 0.01).name('glissement X')
   g.add(pose, 'y', -3, 3, 0.01).name('glissement Y')
+  g.add(pose, 'rot', -Math.PI / 2, Math.PI / 2, 0.001).name('rotation de la paire')
   g.add(pose, 'flip', 0, 1, 1).name('diagonale retournée')
 })
 
@@ -1713,6 +2117,9 @@ function resize() {
   drills.forEach(applyDrillScale)
   placeDrill()
   layoutLasers(laserSweep)
+  // Le SVG des filets travaille en pixels d'écran : il lui faut la fenêtre.
+  detailsSvg.setAttribute('viewBox', `0 0 ${w} ${h}`)
+  layoutDetails()
 }
 
 /**
@@ -1929,6 +2336,10 @@ function applyDrillScale(d) {
   let scale = lerp(pose(d).scale, st.couche.scale, d.flat)
   scale = lerp(scale, vue.scale, d.top)
   scale = lerp(scale, vue.scale, d.axial)
+  // Le gros plan final : la pièce seule au centre peut prendre plus de place
+  // qu'elle n'en avait à côté d'une fiche.
+  const plein = d.cfg.eclate?.plein
+  if (plein) scale = lerp(scale, plein.scale, d.final)
   d.pivot.scale.setScalar(settings.groupScale * scale * stageFit())
 }
 
@@ -2039,10 +2450,19 @@ function placeDrill() {
       // reste là où l'arrivée l'avait posée. `cadre` est la place de cette
       // pointe une fois la tête ouverte — relevée à l'œil, comme les autres
       // stations.
-      const cad = d.cfg.eclate?.cadre
-      tipX = lerp(lerp(lerp(ent.x, vue.x, d.pass), cad ? cad.x : vue.x, d.split), st.sortieX, d.leave)
-      tipY = lerp(lerp(ent.y, vue.y, d.pass), cad ? cad.y : vue.y, d.split)
-      pivotZ = vue.z
+      //
+      // Et le dernier temps recadre une seconde fois : le fût parti, la tête
+      // reste seule et vient au centre du cadre. `plein` est la place de la
+      // pointe à ce moment-là.
+      const ecl = d.cfg.eclate
+      const cad = ecl?.cadre ?? vue
+      const fin = ecl?.plein ?? cad
+      tipX = lerp(
+        lerp(lerp(lerp(ent.x, vue.x, d.pass), cad.x, d.split), fin.x, d.final),
+        st.sortieX, d.leave,
+      )
+      tipY = lerp(lerp(lerp(ent.y, vue.y, d.pass), cad.y, d.split), fin.y, d.final)
+      pivotZ = lerp(vue.z, ecl?.plein ? ecl.plein.z : vue.z, d.final)
       blend = d.axial
     }
 
@@ -2565,7 +2985,7 @@ function tick(now) {
 
   // Les faisceaux passent d'une pose à la suivante au rythme des chapitres —
   // le premier au temps du glissement du foret, les autres au leur.
-  const lp = { ...settings.laserPoses[0] }
+  const lp = { rot: 0, ...settings.laserPoses[0] }
   for (let k = 1; k <= CHAPTERS; k++) {
     const to = settings.laserPoses[k]
     if (!to) break
@@ -2573,6 +2993,7 @@ function tick(now) {
     lp.x = lerp(lp.x, to.x, t)
     lp.y = lerp(lp.y, to.y, t)
     lp.flip = lerp(lp.flip, to.flip, t)
+    lp.rot = lerp(lp.rot, to.rot ?? 0, t)
   }
   layoutLasers(laserSweep, lp)
 
@@ -2586,12 +3007,15 @@ function tick(now) {
   // foret est arrivé, et disparaît dès que le chapitre suivant s'amorce —
   // bien avant que la suivante ne se montre. Un relais, pas un fondu croisé.
   let shown = 0
-  for (let k = 1; k <= CHAPTERS; k++) {
+  for (let k = 1; k <= SPEC_SECTIONS; k++) {
     const arrived = k === 1 ? rise > 0.96 : chapters[k] > 0.62
-    const leaving = k < CHAPTERS && chapters[k + 1] > 0.05
+    // La dernière fiche part comme les autres, au premier mouvement du
+    // chapitre suivant — sauf qu'ici le chapitre suivant n'en amène pas
+    // d'autre. C'est ce qui vide le cadre avant les annotations.
+    const leaving = chapters[k + 1] > 0.05
     if (arrived && !leaving) shown = k
   }
-  for (let k = 1; k <= CHAPTERS; k++) {
+  for (let k = 1; k <= SPEC_SECTIONS; k++) {
     document.body.classList.toggle(`is-spec-${k}`, shown === k)
     // De quel côté la fiche attend quand elle n'est pas à l'écran. Celle
     // qu'on a dépassée est sortie par la gauche ; celle qui vient attend à
@@ -2632,7 +3056,10 @@ function tick(now) {
       : d.cfg.settle
         ? easeOut(clamp01((arrive - 0.28) / Math.max(posed - 0.28, 1e-3)))
         : phase(arrive, 0.35, 1)
-    d.leave = phase(depart, 0, 0.5)
+    // Un foret qui joue le dernier temps ne quitte pas le cadre : c'est lui
+    // qu'on y garde. Sans cette réserve, le chapitre suivant le ferait sortir
+    // par la gauche en même temps qu'on essaie de le centrer.
+    d.leave = d.cfg.eclate ? 0 : phase(depart, 0, 0.5)
     applyDrillScale(d)
 
     // L'éclaté occupe tout ce qui reste de la course une fois le foret posé.
@@ -2647,11 +3074,37 @@ function tick(now) {
       ? easeInOut(clamp01((arrive - posed) / Math.max(1 - posed, 1e-3)))
       : 0
 
+    // Le cinquième chapitre : le recadrage, puis les annotations. Deux temps
+    // dans la même course, et dans cet ordre — on vide le cadre avant d'y
+    // écrire.
+    // `depart` est le chapitre d'après : pour les forets du rail c'est celui
+    // qui les emporte, pour celui-ci c'est son second temps.
+    //
+    // Le recadrage est **fini** quand les annotations commencent, et non pas
+    // en cours : les deux se partagent la course, ils ne la jouent pas
+    // ensemble. C'est le « puis » de la demande — on vide le cadre, on pose
+    // la pièce, et seulement là on écrit dessus.
+    d.final = d.cfg.eclate
+      ? easeInOut(clamp01(depart / Math.max(settings.detailsFrom, 1e-3)))
+      : 0
+
+    // Les annotations arrivent une fois la pièce posée, et la pièce s'arrête
+    // alors de tourner. Pas par souci de calme — par nécessité : chaque filet
+    // vise un point de la géométrie, et sur une tête qui tourne les cinq
+    // points passeraient derrière l'un après l'autre, filets traversant la
+    // pièce. On ne fait pas tourner ce qu'on est en train de légender.
+    d.details = d.cfg.eclate
+      ? easeInOut(clamp01((depart - settings.detailsFrom) /
+          Math.max(1 - settings.detailsFrom, 1e-3)))
+      : 0
+
     // Le régime de l'outil retombe à mesure que la tête s'ouvre : on passe
     // d'un foret qui fraise à une pièce qu'on examine, et une pièce qu'on
     // examine ne file pas sous l'œil. Le freinage porte sur la **vitesse**,
     // pas sur l'angle : la rotation ne recule jamais, elle ralentit.
-    const brake = d.cfg.eclate ? lerp(1, d.cfg.eclate.frein, d.split) : 1
+    const brake = d.cfg.eclate
+      ? lerp(1, d.cfg.eclate.frein, d.split) * (1 - d.details)
+      : 1
     d.spin += settings.spinSpeed * d.cfg.spin * brake * boost * frameDt
     d.spinner.rotation.y = d.cfg.yaw + d.spin
 
@@ -2660,8 +3113,13 @@ function tick(now) {
       // rotation du spinner, qu'il ne remplace pas. C'est ce décalage de
       // régime, et non sa vitesse propre, qui dit que la tête s'est
       // détachée — il suffit donc qu'il soit lisible, pas qu'il soit rapide.
-      d.headSpin += Math.PI * 2 * d.cfg.eclate.tours * d.split * boost * frameDt
+      d.headSpin += Math.PI * 2 * d.cfg.eclate.tours * d.split * (1 - d.details) * boost * frameDt
       applySplit(d)
+      // Les filets ne se recalculent que quand il y a quelque chose à voir.
+      if (d.details > 0.001) placeDetails(d)
+      // `headBox` dit que la tête est là : sans elle les filets viseraient le
+      // coin de l'écran, et il vaut mieux ne rien montrer.
+      document.body.classList.toggle('is-details', d.details > 0.02 && !!d.headBox)
     }
 
     // Le foret du héros joue la bascule ; les autres s'éteignent sur place,
