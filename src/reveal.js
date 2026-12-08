@@ -171,7 +171,10 @@ const LOADER_HOLD = 420
  * scripts/make-silhouette.mjs à partir d'un rendu orthographique Blender.
  */
 export async function mountLoader(host) {
-  const markup = await fetch('/img/foret-silhouette.svg').then((r) => r.text())
+  // Relatif à la base du site : la démo est servie sous /<slug>/ sur le lab,
+  // et une barre initiale irait chercher le tracé à la racine du domaine.
+  const markup = await fetch(`${import.meta.env.BASE_URL}img/foret-silhouette.svg`)
+    .then((r) => r.text())
   const parsed = new DOMParser().parseFromString(markup, 'image/svg+xml')
   const source = parsed.querySelector('path')
   if (!source) return null

@@ -1,9 +1,80 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js'
-import GUI from 'lil-gui'
 import Lenis from 'lenis'
 import 'lenis/dist/lenis.css'
+
+/* ---------- Le panneau de réglages ----------
+
+   lil-gui est un outil d'atelier : c'est par lui qu'on cadre les forets et
+   qu'on règle l'acier, et il n'a rien à faire sur le site publié.
+
+   Il n'est donc chargé qu'en développement — l'import dynamique est tout
+   entier dans la branche morte en production, et le bundle n'emporte pas la
+   bibliothèque. En production, un panneau muet prend sa place.
+
+   Muet, et non absent : le panneau n'est pas qu'une interface. Une fois tous
+   les dossiers bâtis, la scène fait passer chaque contrôleur par son
+   `onChange` (voir plus bas, « passe de synchro ») — c'est **ce** passage qui
+   pousse les valeurs par défaut de `settings` dans les matériaux, les
+   uniformes et les ombres. Retirer le panneau en retirerait la mise en route.
+   Le remplaçant garde donc l'API dont ce passage a besoin, et ne construit
+   simplement aucun DOM. */
+
+class ControleurMuet {
+  constructor(objet, propriete) {
+    this._objet = objet
+    this._propriete = propriete
+    this._onChange = null
+  }
+
+  name() { return this }
+
+  onChange(fn) {
+    this._onChange = fn
+    return this
+  }
+
+  // Même signature que lil-gui : la valeur courante, lue dans l'objet réglé.
+  _callOnChange() { this._onChange?.(this._objet[this._propriete]) }
+}
+
+class PanneauMuet {
+  constructor() {
+    this._controleurs = []
+    this._dossiers = []
+  }
+
+  add(objet, propriete) {
+    const c = new ControleurMuet(objet, propriete)
+    this._controleurs.push(c)
+    return c
+  }
+
+  addColor(objet, propriete) { return this.add(objet, propriete) }
+
+  addFolder() {
+    const f = new PanneauMuet()
+    this._dossiers.push(f)
+    return f
+  }
+
+  close() { return this }
+  open() { return this }
+
+  controllersRecursive() {
+    return this._dossiers.reduce(
+      (tout, f) => tout.concat(f.controllersRecursive()),
+      [...this._controleurs],
+    )
+  }
+
+  foldersRecursive() {
+    return this._dossiers.reduce((tout, f) => tout.concat(f.foldersRecursive()), [...this._dossiers])
+  }
+}
+
+const GUI = import.meta.env.DEV ? (await import('lil-gui')).default : PanneauMuet
 import {
   easeInOut,
   easeOut,
@@ -94,12 +165,26 @@ scene.background = new THREE.Color(CONCRETE_DARK)
 const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 100)
 camera.position.set(0, 0, 6)
 
+/* ---------- Les fichiers de public/ ----------
+
+   Le lab ne sert pas la démo à la racine du domaine mais sous son propre
+   chemin — lab.agence-absolu.com/<slug>/. Vite réécrit bien les chemins
+   absolus qu'il voit passer (ceux de l'index.html et des feuilles de style),
+   mais pas ceux-ci : ce sont des chaînes lues à l'exécution, le chargeur de
+   textures et GLTFLoader les prennent telles quelles. Écrits en dur, ils
+   iraient chercher le fichier à la racine du domaine, où il n'est pas.
+
+   `BASE_URL` est la base du site, barre oblique finale comprise — « / » en
+   développement, « /<slug>/ » une fois publié. Les chemins ci-dessous sont
+   donc relatifs à `public/`, sans barre initiale. */
+const fichier = (chemin) => import.meta.env.BASE_URL + chemin
+
 /* ---------- Le mur de béton ---------- */
 
 const loader = new THREE.TextureLoader()
 
 // Normale tangent-space extraite de la planche de référence.
-const normalMap = loader.load('/textures/concrete-normal.png', () => markLoaded('normal'))
+const normalMap = loader.load(fichier('textures/concrete-normal.png'), () => markLoaded('normal'))
 // Répétition franche, pas en miroir : un miroir ne retourne pas les
 // composantes X/Y de la normale, la pente s'inverserait sur l'axe de pliage et
 // dessinerait un filet en relief. La tuile est raccordée à la génération.
@@ -109,7 +194,7 @@ normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping
 normalMap.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy())
 
 // La photo de béton donne les taches et l'usure lentes de la couleur de base.
-const colorMap = loader.load('/textures/concrete-base.jpg', () => markLoaded('base'))
+const colorMap = loader.load(fichier('textures/concrete-base.jpg'), () => markLoaded('base'))
 colorMap.colorSpace = THREE.SRGBColorSpace
 colorMap.wrapS = colorMap.wrapT = THREE.ClampToEdgeWrapping
 
@@ -183,8 +268,8 @@ const pmrem = new THREE.PMREMGenerator(renderer)
 pmrem.compileEquirectangularShader()
 
 const HDRI_SOURCES = {
-  '512 px (391 Ko gzip)': '/hdr/industrial_512.hdr',
-  '1k (2 Mo)': '/hdr/industrial_1k.hdr',
+  '512 px (391 Ko gzip)': fichier('hdr/industrial_512.hdr'),
+  '1k (2 Mo)': fichier('hdr/industrial_1k.hdr'),
 }
 const envCache = new Map()
 
@@ -742,10 +827,10 @@ const drillMeshes = []
 // instance du foret 4 taillants, posée ailleurs et à une autre échelle. Elle
 // ne coûte ni téléchargement ni géométrie supplémentaires — voir loadModel.
 const DRILL_MODELS = {
-  avant: { url: '/models/foret-335M2000-340.glb', primary: true },
-  fond1: { url: '/models/foret-335M3000.glb' },
-  fond2: { url: '/models/foret-335M3200-540.glb' },
-  carbure: { url: '/models/foret-335M2000-340.glb' },
+  avant: { url: fichier('models/foret-335M2000-340.glb'), primary: true },
+  fond1: { url: fichier('models/foret-335M3000.glb') },
+  fond2: { url: fichier('models/foret-335M3200-540.glb') },
+  carbure: { url: fichier('models/foret-335M2000-340.glb') },
 }
 
 /**
@@ -3473,12 +3558,18 @@ function spinBoost(dt) {
   return 1 + drive * settings.spinScrollBoost
 }
 
-/* ---------- Compteur de FPS ---------- */
+/* ---------- Compteur de FPS ----------
 
-const fpsEl = document.createElement('div')
-fpsEl.id = 'fps'
-fpsEl.textContent = '-- fps'
-document.body.appendChild(fpsEl)
+   Outil d'atelier lui aussi : il surveille ce que coûte un réglage pendant
+   qu'on le tourne. En production il n'a rien à afficher, et `fpsEl` reste
+   nul — les deux endroits qui l'écrivent le savent. */
+
+const fpsEl = import.meta.env.DEV ? document.createElement('div') : null
+if (fpsEl) {
+  fpsEl.id = 'fps'
+  fpsEl.textContent = '-- fps'
+  document.body.appendChild(fpsEl)
+}
 
 let framesSinceSample = 0
 let lastSampleAt = 0
@@ -3526,7 +3617,7 @@ function tick(now) {
   framesSinceSample++
   if (now - lastSampleAt >= 500) {
     const fps = (framesSinceSample * 1000) / (now - lastSampleAt)
-    fpsEl.textContent = `${Math.round(fps)} fps`
+    if (fpsEl) fpsEl.textContent = `${Math.round(fps)} fps`
     framesSinceSample = 0
     lastSampleAt = now
   }
@@ -3971,7 +4062,8 @@ function start() {
 
 function stop() {
   running = false
-  fpsEl.textContent = 'en pause' // sinon le compteur gèle sur sa dernière valeur
+  // Sinon le compteur gèle sur sa dernière valeur.
+  if (fpsEl) fpsEl.textContent = 'en pause'
 }
 
 /**
