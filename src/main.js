@@ -51,6 +51,18 @@ function reelBevel() {
 const lenis = new Lenis({
   duration: 1.15,
   smoothWheel: true,
+  // Et au doigt aussi. Sans ça, Lenis laisse le défilement tactile au
+  // navigateur : il lisse la molette mais ne tient plus la position, et son
+  // `scrollTo` — le vol qui termine un chapitre — se fait annuler par la
+  // première inertie native venue. Le chapitre restait alors en plan, à
+  // mi-course, jusqu'à ce que le doigt finisse le travail.
+  //
+  // `syncTouch` lui rend la main sur le tactile : le vol se joue au doigt
+  // comme à la molette, et le verrou de `scrollTo` vaut pour les deux.
+  syncTouch: true,
+  // Le doigt parcourt une distance réelle, la molette non : au facteur 1 le
+  // défilement tactile traîne derrière le doigt. 1,6 remet la page sous lui.
+  touchMultiplier: 1.6,
 })
 
 
@@ -1559,7 +1571,7 @@ const settings = {
       spin: 1, parallax: 1,
       stacked: { x: 89, y: 142.5, scale: 0.4, pitch: 0.1, roll: 0.08 },
       vue: { x: 33.012, y: 47.973, z: -0.46, scale: 0.8, pitch: -1.586, roll: -2.971 },
-      vueStacked: { x: 78, y: 65, z: -0.46, scale: 0.95, pitch: -1.586, roll: -2.971 },
+      vueStacked: { x: 78, y: 65, z: -0.46, scale: 1.09, pitch: -1.586, roll: -2.971 },
     },
     fond1: {
       visible: true, chapter: 2,
@@ -1568,7 +1580,7 @@ const settings = {
       spin: 1.76, parallax: 0.62,
       stacked: { x: 76.5, y: 143.5, scale: 0.5, pitch: 0.12, roll: 0.2 },
       vue: { x: 69, y: 48.25, z: -7.36, scale: 1.73, pitch: -1.586, roll: 2.919 },
-      vueStacked: { x: 75, y: 65, z: -2.5, scale: 1.25, pitch: -1.586, roll: 2.919 },
+      vueStacked: { x: 75, y: 65, z: -2.5, scale: 1.38, pitch: -1.586, roll: 2.919 },
     },
     fond2: {
       visible: true, chapter: 3,
@@ -1580,7 +1592,7 @@ const settings = {
       // gauche, et son axe vise la caméra depuis ce côté-là — d'où le roll
       // de signe opposé à celui de la section précédente.
       vue: { x: 33, y: 48.25, z: -7.36, scale: 1.73, pitch: -1.586, roll: -2.909 },
-      vueStacked: { x: 30, y: 65, z: -2.5, scale: 1.25, pitch: -1.586, roll: -2.909 },
+      vueStacked: { x: 30, y: 65, z: -2.5, scale: 1.40, pitch: -1.586, roll: -2.909 },
     },
     // La plaquette carbure. Seconde instance du 4 taillants — même fichier,
     // autre rôle : il revient en gros plan, de biais, pour qu'on lise la
@@ -1618,7 +1630,7 @@ const settings = {
       // caméra à z = 6, et la projection explosait. Ici la queue reste à
       // z = −9, la pointe à z = −3.
       vue: { x: 57, y: 52.1, z: -6, scale: 2.6, pitch: 0.441, roll: 0.919 },
-      vueStacked: { x: 50, y: 58, z: -6, scale: 1.7, pitch: 0.441, roll: 0.919 },
+      vueStacked: { x: 50, y: 58, z: -6, scale: 2.98, pitch: 0.441, roll: 0.919 },
       // L'éclaté, dernier temps de la section — et de la page. Le foret
       // arrive de biais, puis sa tête se détache, se retourne vers l'œil et
       // grossit : on finit sur la plaquette elle-même, qui est le sujet.
@@ -1650,6 +1662,10 @@ const settings = {
         // débordait du cadre par le haut si la pointe restait où l'arrivée
         // l'avait posée.
         cadre: { x: 60, y: 66 },
+        // Les deux recadrages ont leur pendant empilé, comme `vueStacked` :
+        // la bande du bas est plus étroite et plus haute que la colonne de
+        // droite, la pièce y vient au milieu et y prend plus de place.
+        cadreStacked: { x: 47, y: 78 },
         // Bras de levier du suivi du curseur, en demi-largeurs de cadre :
         // c'est de combien le point visé s'écarte de l'œil quand le curseur
         // va au bord. À 0 la tête pointe droit sur l'utilisateur et ne bouge
@@ -1660,6 +1676,7 @@ const settings = {
         // La place de la pointe et l'échelle une fois la fiche partie et le
         // fût sorti. Mêmes mesures que `vue` et `cadre`, mêmes unités.
         plein: { x: 50.7, y: 72, z: -6, scale: 2.25 },
+        pleinStacked: { x: 49.5, y: 67.5, z: -6, scale: 2.95 },
         // De combien le fût s'en va vers la droite de l'écran, en longueurs
         // d'outil. Assez pour qu'il ait entièrement quitté le cadre avant que
         // les annotations ne paraissent.
@@ -2643,6 +2660,25 @@ let stackedVueX = 73
  */
 const stackY = (y) => (isStacked ? y + stackedVueDY : y)
 
+/* ---------- La taille de la tête, d'une bande à l'autre ----------
+
+   Les `scale` des vues de face sont relevées sur une bande de référence —
+   celle d'une tablette en portrait. Elles ne s'y transposent pas telles
+   quelles : la tête est posée par sa pointe, et elle grossit *vers l'œil*.
+   La perspective la magnifie donc plus qu'une homothétie ne le ferait, et
+   d'autant plus que la pièce est grosse. Sur un téléphone, où la bande est
+   deux fois plus étroite, la même valeur rendait une tête deux fois et demie
+   plus petite au lieu de deux fois.
+
+   La compensation est volontairement douce — une racine, pas un rapport : il
+   ne s'agit pas d'annuler l'effet de taille, mais de rattraper ce que la
+   perspective prend en plus. L'exposant est relevé à l'écran, sur les deux
+   bouts de la gamme (téléphone et tablette), et le résultat est borné : une
+   bande très large ne doit pas se mettre à rétrécir les têtes. */
+const STACK_SCALE_REF = 1.08
+const stackedZoom = () =>
+  isStacked ? Math.min(Math.max((STACK_SCALE_REF / stage.scale) ** 0.28, 1), 1.3) : 1
+
 // Un objet par foret, réécrit sur place : vueOf est appelée plusieurs fois
 // par image, et en rendre un neuf ne nourrirait que le ramasse-miettes.
 const VUE_STACKED = new Map()
@@ -2655,8 +2691,17 @@ function vueOf(d) {
   Object.assign(v, d.cfg.vueStacked)
   v.x = stackedVueX
   v.y = d.cfg.vueStacked.y + stackedVueDY
+  v.scale = d.cfg.vueStacked.scale * stackedZoom()
   return v
 }
+
+/* Les deux recadrages de l'éclaté, selon la mise en page — même partage que
+   `vueOf` : la pose large est celle de la maquette, la pose empilée celle de
+   la bande du bas. */
+const cadreOf = (d) =>
+  (isStacked && d.cfg.eclate?.cadreStacked) || d.cfg.eclate?.cadre
+const pleinOf = (d) =>
+  (isStacked && d.cfg.eclate?.pleinStacked) || d.cfg.eclate?.plein
 
 /** Une abscisse de recadrage, en écart à la place de face du foret. */
 const stackX = (d, x) =>
@@ -2841,8 +2886,8 @@ function applyDrillScale(d) {
   scale = lerp(scale, vue.scale, d.axial)
   // Le gros plan final : la pièce seule au centre peut prendre plus de place
   // qu'elle n'en avait à côté d'une fiche.
-  const plein = d.cfg.eclate?.plein
-  if (plein) scale = lerp(scale, plein.scale, d.final)
+  const plein = pleinOf(d)
+  if (plein) scale = lerp(scale, plein.scale * stackedZoom(), d.final)
   d.pivot.scale.setScalar(settings.groupScale * scale * stageFit())
 }
 
@@ -3012,13 +3057,14 @@ function placeDrill() {
       // Et le dernier temps recadre une seconde fois : le fût parti, la tête
       // reste seule et vient au centre du cadre. `plein` est la place de la
       // pointe à ce moment-là.
-      const ecl = d.cfg.eclate
       // `vue` sort déjà de vueOf recalée ; les deux recadrages de l'éclaté,
       // eux, sont écrits dans le repère et demandent le même décalage.
-      const cadY = ecl?.cadre ? stackY(ecl.cadre.y) : vue.y
-      const finY = ecl?.plein ? stackY(ecl.plein.y) : cadY
-      const cadX = ecl?.cadre ? stackX(d, ecl.cadre.x) : vue.x
-      const finX = ecl?.plein ? stackX(d, ecl.plein.x) : cadX
+      const cad = cadreOf(d)
+      const fin = pleinOf(d)
+      const cadY = cad ? stackY(cad.y) : vue.y
+      const finY = fin ? stackY(fin.y) : cadY
+      const cadX = cad ? stackX(d, cad.x) : vue.x
+      const finX = fin ? stackX(d, fin.x) : cadX
       tipX = lerp(
         lerp(lerp(lerp(ent.x, vue.x, d.pass), cadX, d.split), finX, d.final),
         st.sortieX, d.leave,
@@ -3028,7 +3074,7 @@ function placeDrill() {
         finY,
         d.final,
       )
-      pivotZ = lerp(vue.z, ecl?.plein ? ecl.plein.z : vue.z, d.final)
+      pivotZ = lerp(vue.z, fin ? fin.z : vue.z, d.final)
       blend = d.axial
     }
 
@@ -3290,6 +3336,8 @@ let transition = 0 // le même, lissé, de 0 au nombre de chapitres
 // d'un geste qui n'a rien à jouer.
 let station = 0
 let committing = false
+// L'heure du décollage, pour le garde-fou de `driveStations`.
+let committedAt = 0
 
 /** Ce que coûte un chapitre, en pixels : la pause, puis la course. */
 function chapterCost() {
@@ -3384,9 +3432,13 @@ transitionPixels = Math.min(Math.max(window.scrollY, 0), totalCourse())
 function driveStations() {
   if (committing) {
     // Garde-fou : `onComplete` est la voie normale, mais un vol interrompu —
-    // un `scrollTo` concurrent, une ancre — laisserait la bascule verrouillée
-    // pour de bon. Arrivé à destination, on rend la main quoi qu'il arrive.
-    if (Math.abs(window.scrollY - stationPixels(station)) < 1.5) committing = false
+    // un `scrollTo` concurrent, une ancre, une inertie native sur un
+    // navigateur tactile — laisserait la bascule verrouillée pour de bon.
+    // Arrivé à destination, on rend la main quoi qu'il arrive ; et passé le
+    // temps du vol, on la rend même si la page n'y est pas, sans quoi un vol
+    // avorté condamnerait le reste de la page.
+    const perdu = performance.now() - committedAt > (settings.transitionFlight + 0.5) * 1000
+    if (perdu || Math.abs(window.scrollY - stationPixels(station)) < 1.5) committing = false
     return
   }
 
@@ -3400,6 +3452,7 @@ function driveStations() {
 
   station = next
   committing = true
+  committedAt = performance.now()
   lenis.scrollTo(stationPixels(station), {
     duration: settings.transitionFlight,
     lock: true, // le défilement est ignoré le temps du vol

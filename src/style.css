@@ -258,7 +258,17 @@ html, body {
      et chassait les forets hors du cadre par le bas. */
   :root { --u: min((100vw - 48px) / 699, 100vh / 1282); }
 
-  .hero { align-items: stretch; padding: calc(24 * var(--u)) 24px; }
+  /* La bande réservée au header, qui viendra se poser là. Elle est prise au
+     sommet de la page et nulle part ailleurs : le texte du héros comme les
+     fiches produit s'y accrochent, et c'est donc le même nombre qui décale
+     les deux. En vh et non en `--u` — c'est une barre d'interface, elle suit
+     la hauteur de l'écran et non l'homothétie de la maquette. */
+  :root { --entete: 8vh; }
+
+  .hero {
+    align-items: stretch;
+    padding: calc(var(--entete) + 24 * var(--u)) 24px calc(24 * var(--u));
+  }
 
   .hero__frame {
     flex-direction: column;
@@ -500,7 +510,7 @@ body.is-past-4 .spec--fourth {
      texte du héros, en haut, et le foret reste dans la bande du bas. */
   .spec {
     left: 24px;
-    top: calc(24 * var(--u));
+    top: calc(var(--entete) + 24 * var(--u));
     width: calc(100% - 48px);
   }
 }
